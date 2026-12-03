@@ -7,6 +7,7 @@ struct ListenView: View {
     @Environment(SittingController.self) private var c
     @FocusState private var focus: Int?     // 0...3 = A...D
     @State private var position = 0.0
+    @State private var confirmExit = false
     private let clock = Timer.publish(every: 0.25, on: .main, in: .common).autoconnect()
     private let letters = ["A", "B", "C", "D"]
 
@@ -64,6 +65,7 @@ struct ListenView: View {
                     Button { c.skip() } label: { Label("Skip", systemImage: "forward.end").lineLimit(1) }
                     Button { c.next() } label: { Label("Next", systemImage: "chevron.right").lineLimit(1) }
                         .disabled(!c.canNext)
+                    Button(role: .destructive) { confirmExit = true } label: { Label("Exit", systemImage: "xmark.circle").lineLimit(1) }
                 }
                 .fixedSize(horizontal: false, vertical: true)
             }
@@ -71,6 +73,12 @@ struct ListenView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .padding(60)
         .onPlayPauseCommand { c.engine.togglePlay() }
+        .onExitCommand { confirmExit = true }       // Menu button
+        .confirmationDialog("Exit this session?", isPresented: $confirmExit, titleVisibility: .visible) {
+            Button("Show results so far") { c.finish() }
+            Button("Discard session", role: .destructive) { c.discardSession() }
+            Button("Keep listening", role: .cancel) {}
+        } message: { Text("Songs you have already ranked can still be scored.") }
         .onChange(of: focus) { _, new in
             // Only listen tiles switch the version; everything else leaves it alone.
             if let new { c.focused(slot: new) }

@@ -181,6 +181,16 @@ final class SittingController {
         }
     }
 
+    /// Leave the session without results. Your song selection is kept.
+    func discardSession() {
+        showNerd = false; engine.analyzer.enabled = false
+        tick?.cancel(); engine.teardown()
+        tasks.values.forEach { $0.cancel() }; tasks = [:]
+        SongPreparer.evict(keeping: [])
+        errorMessage = nil
+        phase = .pick
+    }
+
     func abort(_ message: String) {
         tick?.cancel(); engine.teardown()
         tasks.values.forEach { $0.cancel() }; tasks = [:]

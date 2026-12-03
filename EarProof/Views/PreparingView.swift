@@ -13,7 +13,7 @@ struct PreparingView: View {
             }.frame(width: 200, height: 200)
             Text("Preparing song \(c.index + 1) of \(c.trials.count)").font(.title2)
             Text("Downloading, encoding, aligning and level-matching").foregroundStyle(.secondary)
-            Button("Cancel") { c.abort("Cancelled.") }
+            Button("Cancel") { c.discardSession() }
         }
     }
 }
