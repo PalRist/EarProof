@@ -179,6 +179,16 @@ enum SongPreparer {
 
     // MARK: analysis
 
+    /// Bits per sample from the FLAC STREAMINFO block (the system decoder doesn't report it).
+    static func flacBitDepth(_ url: URL) -> Int? {
+        guard url.pathExtension.lowercased() == "flac",
+              let h = try? FileHandle(forReadingFrom: url), let d = try? h.read(upToCount: 22) else { return nil }
+        try? h.close()
+        guard d.count == 22, d.prefix(4) == Data("fLaC".utf8) else { return nil }
+        let b = [UInt8](d)
+        return Int(((b[20] & 1) << 4) | (b[21] >> 4)) + 1
+    }
+
     static func trackInfo(_ url: URL) throws -> TrackInfo {
         let f = try AVAudioFile(forReading: url)
         let sd = f.fileFormat.streamDescription.pointee
@@ -196,7 +206,7 @@ enum SongPreparer {
         let payload = (try? audioPayloadBytes(url)) ?? Double(bytes)
         return TrackInfo(codec: codec, container: container, sampleRate: f.fileFormat.sampleRate,
                          channels: Int(f.fileFormat.channelCount),
-                         bitDepth: sd.mBitsPerChannel > 0 ? Int(sd.mBitsPerChannel) : (f.fileFormat.settings[AVLinearPCMBitDepthKey] as? Int),
+                         bitDepth: flacBitDepth(url) ?? (sd.mBitsPerChannel > 0 ? Int(sd.mBitsPerChannel) : (f.fileFormat.settings[AVLinearPCMBitDepthKey] as? Int)),
                          kbps: payload * 8 / seconds / 1000, bytes: bytes, seconds: seconds)
     }
 

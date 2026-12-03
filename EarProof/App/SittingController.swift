@@ -162,7 +162,10 @@ final class SittingController {
         trials[index].gainDB = trial.mapping.map { 20 * log10(Double(song.gains[$0] ?? 1)) }
         let slotTiers = trial.mapping            // slots 0...3 = versions A...D
         let start = 0                           // focus lands on A; A/B/C/D are already shuffled per song
+        let mine = index
         try await engine.load(song, slotTiers: slotTiers, initialSlot: start)
+        // You may have moved on, exited or skipped while the audio session was starting.
+        guard index == mine, phase != .reveal, phase != .pick else { engine.teardown(); return }
         focusSlot = start
         phase = .listening
         engine.seek(to: 0, play: true)
@@ -265,7 +268,7 @@ final class SittingController {
         for i in trials.indices where !trials[i].isLabelled { trials[i].skipped = true }
         let sitting = Sitting(id: UUID(), date: Date(), encoderProfile: encoderProfileVersion, songs: trials, outputNote: outputNote)
         finished = sitting
-        HistoryStore.append(sitting)
+        if !sitting.ranked.isEmpty { HistoryStore.append(sitting) }
         phase = .reveal
     }
 }
