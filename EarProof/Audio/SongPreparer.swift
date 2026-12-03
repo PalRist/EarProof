@@ -1,0 +1,335 @@
+import Foundation
+import AVFoundation
+import Accelerate
+import CryptoKit
+
+struct TrackInfo {
+    let codec: String
+    let container: String
+    let sampleRate: Double
+    let channels: Int
+    let bitDepth: Int?
+    let kbps: Double
+    let bytes: Int64
+    let seconds: Double
+}
+
+struct PreparedSong {
+    let trackID: String
+    let dir: URL
+    let files: [Tier: URL]
+    let offsets: [Tier: Int]      // file frame that lines up with lossless frame 0
+    let gains: [Tier: Float]      // level-matching gain (1 = unchanged)
+    let sampleRate: Double
+    let frames: AVAudioFramePosition
+    let sha256: String
+    let kbps: [Tier: Double]       // measured average bitrate of the encoded audio
+    let info: [Tier: TrackInfo]
+    let sourceInfo: TrackInfo
+}
+
+enum PrepError: LocalizedError {
+    case download, decode(String), lossySource, bitrate(Tier, Double), alignment(Tier)
+    var errorDescription: String? {
+        switch self {
+        case .download: "Download failed."
+        case .decode(let m): "Audio error: \(m)"
+        case .lossySource: "Source looks like it came from a lossy file."
+        case .bitrate(let t, let b): "\(t.title) encoded at \(Int(b / 1000)) kbps, outside 2% of target."
+        case .alignment(let t): "Could not align \(t.title) to the sample."
+        }
+    }
+}
+
+enum SongPreparer {
+    static var cacheRoot: URL {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("songs")
+    }
+    static func dir(for id: String) -> URL { cacheRoot.appendingPathComponent(id) }
+
+    static func evict(keeping ids: Set<String>) {
+        let fm = FileManager.default
+        for u in (try? fm.contentsOfDirectory(at: cacheRoot, includingPropertiesForKeys: nil)) ?? []
+        where !ids.contains(u.lastPathComponent) { try? fm.removeItem(at: u) }
+    }
+
+    /// Whole pipeline for one song. `progress` is 0...1.
+    static func prepare(_ track: Track, progress: @escaping @Sendable (Double) -> Void) async throws -> PreparedSong {
+        try await Task.detached(priority: .userInitiated) {
+            let fm = FileManager.default
+            let dir = dir(for: track.id)
+            try? fm.removeItem(at: dir)
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+
+            // 1. download
+            let source = dir.appendingPathComponent("source.flac")
+            if track.flacURL.isFileURL {
+                try fm.copyItem(at: track.flacURL, to: source)      // local file: no download
+            } else {
+                let (tmp, resp) = try await URLSession.shared.download(from: track.flacURL)
+                if let h = resp as? HTTPURLResponse, !(200..<300).contains(h.statusCode) { throw PrepError.download }
+                try fm.moveItem(at: tmp, to: source)
+            }
+            progress(0.25)
+            let sha = try sha256(of: source)
+
+            let src: AVAudioFile
+            do { src = try AVAudioFile(forReading: source) } catch { throw PrepError.decode("FLAC unreadable") }
+            let srcRate = src.processingFormat.sampleRate
+            let srcChannels = src.processingFormat.channelCount
+
+            // Check 4: spectrum
+            if srcRate >= 44_100, looksLossy(src) { throw PrepError.lossySource }
+
+            // 2. one resample to <= 48 kHz; mono/multichannel -> stereo
+            let rate = min(srcRate, 48_000)
+            var lossless = source
+            if srcRate > 48_000 || srcChannels != 2 {
+                lossless = dir.appendingPathComponent("lossless.m4a")
+                try convert(from: source, to: lossless, rate: rate,
+                            settings: [AVFormatIDKey: kAudioFormatAppleLossless, AVSampleRateKey: rate,
+                                       AVNumberOfChannelsKey: 2, AVEncoderBitDepthHintKey: 24])
+            }
+            progress(0.4)
+
+            // 3. fixed AAC profile, three bitrates in parallel
+            var files: [Tier: URL] = [.lossless: lossless]
+            try await withThrowingTaskGroup(of: (Tier, URL).self) { g in
+                for tier in Tier.lossy {
+                    g.addTask {
+                        let out = dir.appendingPathComponent("\(tier.rawValue).m4a")
+                        try convert(from: lossless, to: out, rate: rate, settings: aacSettings(rate: rate, bitrate: tier.bitrate!))
+                        return (tier, out)
+                    }
+                }
+                for try await (t, u) in g { files[t] = u }
+            }
+            progress(0.7)
+
+            // 6. bitrate check
+            var kbps: [Tier: Double] = [:]
+            for tier in Tier.lossy {
+                let f = try AVAudioFile(forReading: files[tier]!)
+                let seconds = Double(f.length) / f.processingFormat.sampleRate
+                let size = try audioPayloadBytes(files[tier]!)
+                let actual = size * 8 / seconds
+                kbps[tier] = actual / 1000
+                if abs(actual - Double(tier.bitrate!)) / Double(tier.bitrate!) > 0.02 { throw PrepError.bitrate(tier, actual) }
+            }
+
+            // 4. align
+            let ref = try AVAudioFile(forReading: lossless)
+            var offsets: [Tier: Int] = [.lossless: 0]
+            let window = try alignmentWindow(ref)
+            for tier in Tier.lossy {
+                guard let o = try align(reference: ref, candidate: files[tier]!, window: window) else { throw PrepError.alignment(tier) }
+                offsets[tier] = o
+            }
+            progress(0.85)
+
+            // 5. level-match to lossless
+            var gains: [Tier: Float] = [.lossless: 1]
+            let refRMS = try rms(of: lossless)
+            for tier in Tier.lossy {
+                let r = try rms(of: files[tier]!)
+                gains[tier] = r > 0 ? Float(min(refRMS / r, 4)) : 1
+            }
+            progress(1)
+
+            return PreparedSong(trackID: track.id, dir: dir, files: files, offsets: offsets, gains: gains,
+                                sampleRate: ref.processingFormat.sampleRate, frames: ref.length, sha256: sha, kbps: kbps,
+                                info: Dictionary(uniqueKeysWithValues: try files.map { ($0.key, try trackInfo($0.value)) }),
+                                sourceInfo: try trackInfo(source))
+        }.value
+    }
+
+    // MARK: encode
+
+    static func aacSettings(rate: Double, bitrate: Int) -> [String: Any] {
+        [AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: rate, AVNumberOfChannelsKey: 2,
+         AVEncoderBitRateKey: bitrate, AVEncoderBitRateStrategyKey: AVAudioBitRateStrategy_Constant,
+         AVEncoderAudioQualityKey: AVAudioQuality.max.rawValue]
+    }
+
+    /// Decode `from`, convert to stereo float at `rate`, write with `settings`.
+    static func convert(from: URL, to: URL, rate: Double, settings: [String: Any]) throws {
+        let inFile = try AVAudioFile(forReading: from)
+        let outFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, channels: 2, interleaved: false)!
+        guard let conv = AVAudioConverter(from: inFile.processingFormat, to: outFormat) else { throw PrepError.decode("converter") }
+        conv.sampleRateConverterQuality = AVAudioQuality.max.rawValue
+        let out = try AVAudioFile(forWriting: to, settings: settings, commonFormat: .pcmFormatFloat32, interleaved: false)
+        let inCap: AVAudioFrameCount = 16_384
+        let inBuf = AVAudioPCMBuffer(pcmFormat: inFile.processingFormat, frameCapacity: inCap)!
+        let outBuf = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: 32_768)!
+        var done = false
+        while !done {
+            var err: NSError?
+            let status = conv.convert(to: outBuf, error: &err) { _, st in
+                if inFile.framePosition >= inFile.length { st.pointee = .endOfStream; return nil }
+                do { try inFile.read(into: inBuf, frameCount: inCap) } catch { st.pointee = .endOfStream; return nil }
+                if inBuf.frameLength == 0 { st.pointee = .endOfStream; return nil }
+                st.pointee = .haveData
+                return inBuf
+            }
+            if let err { throw PrepError.decode(err.localizedDescription) }
+            if outBuf.frameLength > 0 { try out.write(from: outBuf) }
+            if status == .endOfStream || status == .error || status == .inputRanDry { done = true }
+        }
+    }
+
+    // MARK: analysis
+
+    static func trackInfo(_ url: URL) throws -> TrackInfo {
+        let f = try AVAudioFile(forReading: url)
+        let sd = f.fileFormat.streamDescription.pointee
+        let codec: String
+        switch sd.mFormatID {
+        case kAudioFormatMPEG4AAC: codec = "AAC-LC"
+        case kAudioFormatAppleLossless: codec = "Apple Lossless (ALAC)"
+        case kAudioFormatFLAC: codec = "FLAC"
+        default: codec = "\(sd.mFormatID)"
+        }
+        let ext = url.pathExtension.lowercased()
+        let container = ext == "m4a" ? "MPEG-4 (.m4a)" : ext.uppercased()
+        let seconds = Double(f.length) / f.fileFormat.sampleRate
+        let bytes = (try FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
+        let payload = (try? audioPayloadBytes(url)) ?? Double(bytes)
+        return TrackInfo(codec: codec, container: container, sampleRate: f.fileFormat.sampleRate,
+                         channels: Int(f.fileFormat.channelCount),
+                         bitDepth: sd.mBitsPerChannel > 0 ? Int(sd.mBitsPerChannel) : (f.fileFormat.settings[AVLinearPCMBitDepthKey] as? Int),
+                         kbps: payload * 8 / seconds / 1000, bytes: bytes, seconds: seconds)
+    }
+
+    /// Encoded audio bytes only, excluding container overhead.
+    static func audioPayloadBytes(_ url: URL) throws -> Double {
+        var id: AudioFileID?
+        guard AudioFileOpenURL(url as CFURL, .readPermission, 0, &id) == noErr, let id else { throw PrepError.decode("m4a unreadable") }
+        defer { AudioFileClose(id) }
+        var bytes: UInt64 = 0
+        var size = UInt32(MemoryLayout<UInt64>.size)
+        guard AudioFileGetProperty(id, kAudioFilePropertyAudioDataByteCount, &size, &bytes) == noErr else { throw PrepError.decode("size") }
+        return Double(bytes)
+    }
+
+    static func sha256(of url: URL) throws -> String {
+        let h = try FileHandle(forReadingFrom: url); defer { try? h.close() }
+        var hasher = SHA256()
+        while let d = try h.read(upToCount: 1 << 20), !d.isEmpty { hasher.update(data: d) }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func readMono(_ f: AVAudioFile, start: AVAudioFramePosition, count: Int) throws -> [Float] {
+        guard start < f.length else { return [] }
+        f.framePosition = max(0, start)
+        let n = AVAudioFrameCount(min(Int64(count), f.length - max(0, start)))
+        guard n > 0, let buf = AVAudioPCMBuffer(pcmFormat: f.processingFormat, frameCapacity: n) else { return [] }
+        try f.read(into: buf, frameCount: n)
+        return mono(buf)
+    }
+
+    static func mono(_ buf: AVAudioPCMBuffer) -> [Float] {
+        let n = Int(buf.frameLength)
+        guard n > 0, let ch = buf.floatChannelData else { return [] }
+        var out = [Float](repeating: 0, count: n)
+        let c = Int(buf.format.channelCount)
+        for i in 0..<c { vDSP.add(out, UnsafeBufferPointer(start: ch[i], count: n), result: &out) }
+        if c > 1 { vDSP.multiply(1 / Float(c), out, result: &out) }
+        return out
+    }
+
+    /// Whole-file RMS, streamed.
+    static func rms(of url: URL) throws -> Double {
+        let f = try AVAudioFile(forReading: url)
+        let buf = AVAudioPCMBuffer(pcmFormat: f.processingFormat, frameCapacity: 65_536)!
+        var sum = 0.0, count = 0.0
+        while f.framePosition < f.length {
+            try f.read(into: buf)
+            if buf.frameLength == 0 { break }
+            let n = vDSP_Length(buf.frameLength)
+            for c in 0..<Int(buf.format.channelCount) {
+                var s: Float = 0
+                vDSP_svesq(buf.floatChannelData![c], 1, &s, n)
+                sum += Double(s); count += Double(n)
+            }
+        }
+        return count > 0 ? (sum / count).squareRoot() : 0
+    }
+
+    /// Sharp cut-off check: lots of energy at 10-15 kHz but almost none above 16.5 kHz.
+    static func looksLossy(_ f: AVAudioFile) -> Bool {
+        let n = 8192, log2n = vDSP_Length(13)
+        guard let setup = vDSP_create_fftsetup(log2n, FFTRadix(kFFTRadix2)) else { return false }
+        defer { vDSP_destroy_fftsetup(setup) }
+        let rate = f.processingFormat.sampleRate
+        let bin = { (hz: Double) in Int(hz / rate * Double(n)) }
+        var window = [Float](repeating: 0, count: n)
+        vDSP_hann_window(&window, vDSP_Length(n), Int32(vDSP_HANN_NORM))
+        var mid = 0.0, high = 0.0, used = 0
+        for k in 1...6 {
+            let start = f.length * Int64(k) / 7
+            guard let x = try? readMono(f, start: start, count: n), x.count == n else { continue }
+            var w = [Float](repeating: 0, count: n)
+            vDSP.multiply(x, window, result: &w)
+            var real = [Float](repeating: 0, count: n / 2), imag = [Float](repeating: 0, count: n / 2)
+            var power = [Float](repeating: 0, count: n / 2)
+            real.withUnsafeMutableBufferPointer { r in imag.withUnsafeMutableBufferPointer { i in
+                var split = DSPSplitComplex(realp: r.baseAddress!, imagp: i.baseAddress!)
+                w.withUnsafeBufferPointer { p in
+                    p.baseAddress!.withMemoryRebound(to: DSPComplex.self, capacity: n / 2) { vDSP_ctoz($0, 2, &split, 1, vDSP_Length(n / 2)) }
+                }
+                vDSP_fft_zrip(setup, &split, 1, log2n, FFTDirection(kFFTDirection_Forward))
+                vDSP_zvmags(&split, 1, &power, 1, vDSP_Length(n / 2))
+            } }
+            let m = power[bin(10_000)..<bin(15_000)].reduce(0, +) / Float(bin(15_000) - bin(10_000))
+            let hiEnd = min(bin(min(20_000, rate / 2 - 500)), n / 2)
+            guard hiEnd > bin(16_500) else { return false }
+            let h = power[bin(16_500)..<hiEnd].reduce(0, +) / Float(hiEnd - bin(16_500))
+            if m > 1e-6 { mid += Double(m); high += Double(h); used += 1 }
+        }
+        guard used >= 2 else { return false }
+        return 10 * log10(mid / max(high, 1e-30)) > 60
+    }
+
+    // MARK: alignment
+
+    /// A loud-enough stretch near the start of the song to correlate on.
+    static func alignmentWindow(_ ref: AVAudioFile) throws -> (start: AVAudioFramePosition, samples: [Float]) {
+        let rate = Int(ref.processingFormat.sampleRate)
+        let len = rate * 3 / 2
+        let probe = try readMono(ref, start: 0, count: rate * 30)
+        let block = 4096
+        var s = 0
+        var i = 0
+        while i + block < probe.count {
+            var r: Float = 0
+            vDSP_rmsqv(Array(probe[i..<(i + block)]), 1, &r, vDSP_Length(block))
+            if r > 0.02 { s = i; break }
+            i += block
+        }
+        s = max(s, 8192)   // leave room for negative lags
+        return (AVAudioFramePosition(s), try readMono(ref, start: AVAudioFramePosition(s), count: len))
+    }
+
+    /// Sample offset d so that candidate[i + d] ~= reference[i]; nil if the peak is not clean.
+    static func align(reference: AVAudioFile, candidate: URL, window: (start: AVAudioFramePosition, samples: [Float])) throws -> Int? {
+        let lag = 8192
+        let cand = try AVAudioFile(forReading: candidate)
+        let ref = window.samples
+        let region = try readMono(cand, start: window.start - AVAudioFramePosition(lag), count: ref.count + 2 * lag)
+        guard region.count >= ref.count + 2 * lag else { return nil }
+        let results = 2 * lag + 1
+        var corr = [Float](repeating: 0, count: results)
+        vDSP_conv(region, 1, ref, 1, &corr, 1, vDSP_Length(results), vDSP_Length(ref.count))
+        var peak: Float = 0; var idx: vDSP_Length = 0
+        vDSP_maxvi(corr, 1, &peak, &idx, vDSP_Length(results))
+        var refE: Float = 0; vDSP_svesq(ref, 1, &refE, vDSP_Length(ref.count))
+        var candE: Float = 0
+        region.withUnsafeBufferPointer { p in vDSP_svesq(p.baseAddress! + Int(idx), 1, &candE, vDSP_Length(ref.count)) }
+        let norm = peak / max((refE * candE).squareRoot(), 1e-12)
+        guard norm > 0.9 else { return nil }
+        // peak must be a single clear sample, not a plateau
+        let i = Int(idx)
+        guard i > 0, i < results - 1, corr[i] > corr[i - 1], corr[i] > corr[i + 1] else { return nil }
+        return i - lag
+    }
+}

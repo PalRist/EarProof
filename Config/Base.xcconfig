@@ -1,0 +1,5 @@
+// Built-in client ID comes from the git-ignored Secrets.xcconfig (see Secrets.example.xcconfig).
+JAMENDO_CLIENT_ID =
+// Apple Developer Team ID used for signing (set it in Secrets.xcconfig).
+DEVELOPMENT_TEAM =
+#include? "../Secrets.xcconfig"

@@ -1,0 +1,38 @@
+name: EarProof
+options:
+  deploymentTarget:
+    tvOS: "27.0"
+  createIntermediateGroups: true
+configs:
+  Debug: debug
+  TestFlight: release
+  Release: release
+configFiles:
+  Debug: Config/Debug.xcconfig
+  TestFlight: Config/TestFlight.xcconfig
+  Release: Config/Release.xcconfig
+targets:
+  EarProof:
+    type: application
+    platform: tvOS
+    sources: [EarProof]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.earproof.app
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "3"
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: $(DEVELOPMENT_TEAM)
+        CODE_SIGN_ENTITLEMENTS: EarProof/EarProof.entitlements
+        ASSETCATALOG_COMPILER_APPICON_NAME: "App Icon & Top Shelf Image"
+    info:
+      path: EarProof/Info.plist
+      properties:
+        CFBundleDisplayName: EarProof
+        ITSAppUsesNonExemptEncryption: false
+        LSApplicationCategoryType: public.app-category.music
+        UILaunchScreen: {}
+        JamendoClientID: $(JAMENDO_CLIENT_ID)
+        NSLocalNetworkUsageDescription: EarProof receives FLAC files from your phone or computer on your local network.

@@ -1,0 +1,91 @@
+# EarProof
+
+**A blind listening test for Apple TV. Can you really hear the difference between lossless and compressed audio?**
+
+EarProof is a small, single-purpose tvOS app written in SwiftUI with no third-party dependencies. You pick songs, then listen to each one in four hidden versions: the lossless original and three AAC encodes at 320, 256 and 128 kbps. You switch between versions A, B, C and D while the song keeps playing, and rank them. Your answers stay hidden until the end, where a gauge shows your score, the exact chance of getting it by guessing, and where your hearing stops.
+
+> Status: pre-release. Built for tvOS 27. Not yet tested on every Apple TV model.
+
+## How the test stays fair
+
+- **One source per song.** All four versions come from the same lossless FLAC. The Apple TV makes the lossy versions itself, with the same fixed AAC encoder settings every time (Apple's AAC-LC, constant bitrate, maximum quality, stereo).
+- **Level-matched.** Each version's loudness is measured over the whole song and matched to the lossless one. This is always on, because louder sounds better.
+- **Sample-aligned.** Versions are aligned by cross-correlation, so switching changes the sound and never the timing. A song that can't be aligned cleanly is refused.
+- **Bitrate-checked.** Each encode's measured bitrate must be within 2% of its target before the test starts.
+- **Randomised per song.** A–D are shuffled with a Fisher–Yates shuffle on the system random number generator, and the assignment stays in memory until the results screen.
+- **Fake-lossless detection.** A spectrum check on download flags FLAC files that were made from lossy sources.
+- **Exact statistics.** The score is 100 × (5 − average distance) ÷ 5. The "beat guessing" mark and the chance-by-guessing figure are computed exactly from the distribution of random rankings, not approximated.
+
+## Features
+
+- Pick any number of songs, up to a limit the app enforces. Quick pick fills the sitting at random from a curated Jamendo playlist ("Fresh & New").
+- Search Jamendo, or browse by genre and mood.
+- **Add your own FLAC files** from a phone or computer: the app runs a PIN-protected local web server only while its "My files" screen is open.
+- Instant switching between versions (5 ms equal-power crossfade, all versions play in step), with restart and ±15 s seeking.
+- The next song is prepared in the background while the current one plays.
+- A live **analyser** (spectrum, peak and RMS level, bandwidth, playback details). Encoding details such as codec and bitrate can be revealed on request, and the results screen flags songs where you looked.
+- Results dashboard: score gauge, "where your hearing stops" per quality pair, hit rate per quality, confusion grid, per-song detail. History of the last 20 sittings is kept locally and in iCloud key-value storage.
+- Warns when audio goes out over Bluetooth, which re-encodes it and can hide differences.
+
+## Music source
+
+Songs come from [Jamendo](https://www.jamendo.com), whose catalogue is Creative Commons licensed. EarProof only lists tracks that allow download, return a FLAC file and start with the `fLaC` signature. It uses a Jamendo API client ID registered for **non-commercial** use, so the app is free, with no ads or in-app purchases. Anyone can enter their own client ID in Settings.
+
+Apple Music and Spotify can't provide lossless audio an app is allowed to process, which is why they aren't used.
+
+## Privacy
+
+No accounts, no analytics, no tracking, no backend. See [docs/privacy-policy.md](docs/privacy-policy.md).
+
+## Requirements
+
+- Xcode 27 and the tvOS 27 SDK
+- [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`)
+- A free Jamendo developer client ID: <https://devportal.jamendo.com>
+
+## Build and run
+
+```sh
+git clone <this repo> && cd EarProof
+
+# 1. Secrets (git-ignored)
+cp Secrets.example.xcconfig Secrets.xcconfig
+#    edit Secrets.xcconfig: JAMENDO_CLIENT_ID and your DEVELOPMENT_TEAM
+
+# 2. Check that the Jamendo ID works
+scripts/check-jamendo.sh
+
+# 3. Generate the Xcode project and open it
+xcodegen generate
+open EarProof.xcodeproj
+```
+
+Choose an Apple TV simulator or device and run. The **client ID** is the short value in the Jamendo portal, not the longer client secret.
+
+## Project layout
+
+```
+EarProof/
+  App/       app entry and SittingController (the test state machine)
+  Audio/     SongPreparer (download, transcode, align, level-match),
+             PlaybackEngine (four players in step), SpectrumAnalyzer
+  Jamendo/   API client, local FLAC library and upload server, settings, Keychain
+  Model/     data model and scoring maths
+  Views/     Pick songs, Listen, Reveal (results), Settings, Local files
+Config/      xcconfig files (Debug / TestFlight / Release)
+scripts/     check-jamendo.sh, generate-app-icon.swift
+docs/        privacy policy, App Store checklist
+project.yml  XcodeGen project definition
+```
+
+The app icon is drawn in code: edit `scripts/generate-app-icon.swift` and run it against `EarProof/Assets.xcassets` to regenerate the layers.
+
+## Limits and honest caveats
+
+- Switching is sample-aligned and level-matched, but the test is only as good as your output chain. Use HDMI or a wired connection to a good system, not TV speakers or Bluetooth.
+- Files sent from a phone are kept in the app's cache, so tvOS may delete them when storage runs low.
+- Some Jamendo tracks are licensed "no derivatives". EarProof makes temporary lossy copies on your device for a private listening test and never shares them.
+
+## License
+
+Source code: [Mozilla Public License 2.0](LICENSE). In short, you may use, modify and ship it, including in closed-source and App Store apps. If you change a file from this project and distribute the result, you must share your changes to that file under the MPL. The "EarProof" name and icon are not licensed for reuse in forks. Music remains under each artist's Creative Commons licence.

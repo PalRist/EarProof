@@ -1,0 +1,198 @@
+import Foundation
+import Network
+import Observation
+
+/// Tiny HTTP server so you can send FLAC files from a phone or computer on the same network.
+/// Runs only while the "Add your own files" screen is open and needs the PIN in the address.
+@MainActor @Observable
+final class UploadServer {
+    private(set) var address: String?
+    private(set) var pin = ""
+    var received: [String] = []
+    private(set) var error: String?
+    var onFile: (@MainActor () -> Void)?
+
+    private var listener: NWListener?
+    private let port: UInt16 = 8080
+    nonisolated static let maxBytes = 1_500_000_000
+
+    func start() {
+        stop()
+        pin = String(format: "%04d", Int.random(in: 0...9999))
+        error = nil; received = []
+        do {
+            let l = try NWListener(using: .tcp, on: NWEndpoint.Port(rawValue: port)!)
+            let pin = self.pin
+            let sink = Sink(self)
+            l.newConnectionHandler = { conn in
+                let handler = UploadConnection(conn, pin: pin) { name in sink.got(name) }
+                handler.start()
+            }
+            l.stateUpdateHandler = { st in
+                if case .failed(let e) = st { Task { @MainActor in sink.server?.error = e.localizedDescription } }
+            }
+            l.start(queue: .global(qos: .userInitiated))
+            listener = l
+            address = Self.localIPv4().map { "http://\($0):\(port)/\(pin)/" }
+            if address == nil { error = "Connect the Apple TV to your network first." }
+        } catch { self.error = error.localizedDescription }
+    }
+
+    func stop() { listener?.cancel(); listener = nil }
+
+    nonisolated static func localIPv4() -> String? {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return nil }
+        defer { freeifaddrs(ifaddr) }
+        var best: String?
+        for p in sequence(first: first, next: { $0.pointee.ifa_next }) {
+            let i = p.pointee
+            guard let sa = i.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET), (i.ifa_flags & UInt32(IFF_UP)) != 0 else { continue }
+            let name = String(cString: i.ifa_name)
+            guard name.hasPrefix("en") else { continue }
+            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            getnameinfo(sa, socklen_t(sa.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST)
+            let ip = String(cString: host)
+            if !ip.hasPrefix("169.254") { best = best ?? ip }
+        }
+        return best
+    }
+}
+
+/// Hands results from background queues back to the main-actor server.
+final class Sink: @unchecked Sendable {
+    weak var server: UploadServer?
+    init(_ s: UploadServer) { server = s }
+    func got(_ name: String) { Task { @MainActor in server?.received.append(name); server?.onFile?() } }
+}
+
+/// One HTTP connection: parses the request head, then streams an upload body to disk.
+final class UploadConnection: @unchecked Sendable {
+    private let conn: NWConnection
+    private let pin: String
+    private let done: @Sendable (String) -> Void
+    private var buffer = Data()
+    private var file: FileHandle?
+    private var tmp: URL?
+    private var remaining = 0
+    private var name = ""
+    private let q = DispatchQueue(label: "earproof.upload")
+
+    init(_ conn: NWConnection, pin: String, done: @escaping @Sendable (String) -> Void) {
+        self.conn = conn; self.pin = pin; self.done = done
+    }
+
+    func start() {
+        conn.start(queue: q)
+        receive()
+    }
+
+    private func receive() {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 256 * 1024) { [self] data, _, isDone, err in
+            if let data, !data.isEmpty { handle(data) }
+            if err != nil || (isDone && file == nil && remaining == 0) { cleanup(); return }
+            if conn.state != .cancelled { receive() }
+        }
+    }
+
+    private func handle(_ data: Data) {
+        if file != nil { write(data); return }
+        buffer.append(data)
+        guard let r = buffer.range(of: Data("\r\n\r\n".utf8)) else {
+            if buffer.count > 16_384 { respond(431, "Header too large") }
+            return
+        }
+        let head = String(decoding: buffer[..<r.lowerBound], as: UTF8.self)
+        let rest = buffer[r.upperBound...]
+        buffer = Data()
+        route(head, body: Data(rest))
+    }
+
+    private func route(_ head: String, body: Data) {
+        let lines = head.components(separatedBy: "\r\n")
+        let parts = (lines.first ?? "").split(separator: " ")
+        guard parts.count >= 2 else { return respond(400, "Bad request") }
+        let method = String(parts[0])
+        let comps = URLComponents(string: String(parts[1]))
+        let path = comps?.path ?? "/"
+        let seg = path.split(separator: "/").map(String.init)
+        guard seg.first == pin else { return respond(403, "Wrong PIN") }
+        var length = 0
+        for l in lines.dropFirst() {
+            let kv = l.split(separator: ":", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+            if kv.count == 2, kv[0].lowercased() == "content-length" { length = Int(kv[1]) ?? 0 }
+        }
+        if method == "GET", seg.count == 1 { return respond(200, UploadPage.html, type: "text/html; charset=utf-8") }
+        if method == "POST", seg.count == 2, seg[1] == "upload" {
+            guard length > 0, length <= UploadServer.maxBytes else { return respond(413, "File too large") }
+            name = LocalLibrary.safeName(comps?.queryItems?.first { $0.name == "name" }?.value ?? "track.flac")
+            let t = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            FileManager.default.createFile(atPath: t.path, contents: nil)
+            guard let h = try? FileHandle(forWritingTo: t) else { return respond(500, "Cannot write") }
+            tmp = t; file = h; remaining = length
+            write(body)
+            return
+        }
+        respond(404, "Not found")
+    }
+
+    private func write(_ data: Data) {
+        let chunk = data.prefix(remaining)
+        try? file?.write(contentsOf: chunk)
+        remaining -= chunk.count
+        if remaining <= 0 { finish() }
+    }
+
+    private func finish() {
+        try? file?.close(); file = nil
+        guard let t = tmp else { return }
+        defer { tmp = nil }
+        guard LocalLibrary.isValidFLAC(t) else {
+            try? FileManager.default.removeItem(at: t)
+            return respond(400, "Not a readable FLAC file")
+        }
+        let dest = LocalLibrary.uniqueURL(name)
+        do { try FileManager.default.moveItem(at: t, to: dest) } catch { return respond(500, "Cannot save") }
+        done(dest.lastPathComponent)
+        respond(200, "ok")
+    }
+
+    private func respond(_ code: Int, _ text: String, type: String = "text/plain; charset=utf-8") {
+        let body = Data(text.utf8)
+        let status = [200: "OK", 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 413: "Payload Too Large", 431: "Header Too Large", 500: "Server Error"][code] ?? "Error"
+        var out = Data("HTTP/1.1 \(code) \(status)\r\nContent-Type: \(type)\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n".utf8)
+        out.append(body)
+        conn.send(content: out, completion: .contentProcessed { [self] _ in cleanup() })
+    }
+
+    private func cleanup() {
+        try? file?.close(); file = nil
+        if let t = tmp { try? FileManager.default.removeItem(at: t); tmp = nil }
+        conn.cancel()
+    }
+}
+
+enum UploadPage {
+    static let html = """
+    <!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>EarProof – add FLAC files</title>
+    <style>body{font:17px -apple-system,Helvetica,sans-serif;background:#1e1b4b;color:#eee;margin:0;padding:24px;max-width:640px;margin:auto}
+    h1{margin-top:0}.drop{border:2px dashed #a78bfa;border-radius:16px;padding:40px;text-align:center}
+    button{font:inherit;padding:12px 20px;border-radius:12px;border:0;background:#a78bfa;color:#111}
+    li{margin:8px 0}progress{width:100%}.err{color:#fca5a5}.ok{color:#86efac}</style></head><body>
+    <h1>EarProof</h1><p>Send FLAC files to your Apple TV. Only lossless FLAC works.</p>
+    <div class="drop" id="drop"><p>Drop FLAC files here</p><input type="file" id="f" accept=".flac,audio/flac" multiple hidden>
+    <button onclick="document.getElementById('f').click()">Choose files</button></div><ul id="list"></ul>
+    <script>
+    const list=document.getElementById('list');
+    function send(file){const li=document.createElement('li');li.textContent=file.name+' ';const p=document.createElement('progress');p.max=1;p.value=0;li.appendChild(p);list.appendChild(li);
+      const x=new XMLHttpRequest();x.open('POST','upload?name='+encodeURIComponent(file.name));
+      x.upload.onprogress=e=>{if(e.lengthComputable)p.value=e.loaded/e.total};
+      x.onload=()=>{p.remove();const s=document.createElement('span');s.className=x.status==200?'ok':'err';s.textContent=x.status==200?'✓ received':'✗ '+x.responseText;li.appendChild(s)};
+      x.onerror=()=>{p.remove();li.append('✗ failed')};x.send(file)}
+    const go=fs=>[...fs].forEach(send);
+    document.getElementById('f').onchange=e=>go(e.target.files);
+    const d=document.getElementById('drop');d.ondragover=e=>{e.preventDefault()};d.ondrop=e=>{e.preventDefault();go(e.dataTransfer.files)};
+    </script></body></html>
+    """
+}
