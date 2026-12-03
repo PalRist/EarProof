@@ -39,9 +39,10 @@ struct ListenView: View {
             .scrollClipDisabled()
             .frame(width: 420)
             .frame(maxHeight: .infinity)
+            .focusSection()
 
             VStack(alignment: .leading, spacing: 36) {
-                playBar
+                playBar.focusSection()
 
                 Spacer(minLength: 0)
                 VStack(alignment: .leading, spacing: 28) {
@@ -50,6 +51,7 @@ struct ListenView: View {
                         .font(.callout).foregroundStyle(.secondary)
                     HStack(spacing: 44) { ForEach(0..<4, id: \.self) { column($0) } }.padding(.top, 12)
                 }
+                .focusSection()      // pressing right from the analyser lands on A–D
 
                 Spacer(minLength: 0)
 
@@ -73,6 +75,7 @@ struct ListenView: View {
                     }
                 }
                 .fixedSize(horizontal: false, vertical: true)
+                .focusSection()
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -169,11 +172,13 @@ struct NerdPanel: View {
                 HStack { Text("40 Hz"); Spacer(); Text("1 kHz"); Spacer(); Text(String(format: "%.0f kHz", min(22, c.engine.outputSampleRate / 2000))) }
                     .font(.caption2).foregroundStyle(.secondary)
 
-                Group {
+                block {
                     section("Signal")
                     row("Peak", String(format: "%.1f dBFS", s.peakDB))
                     row("RMS", String(format: "%.1f dBFS", s.rmsDB))
                     row("Energy up to", String(format: "%.1f kHz", s.bandwidthHz / 1000))
+                }
+                block {
                     section("Playback")
                     row("Position", String(format: "%.1f s", c.engine.position))
                     row("Length", String(format: "%.1f s", c.engine.duration))
@@ -183,7 +188,9 @@ struct NerdPanel: View {
                     row("Switches", "\(c.trial.switches)")
                     row("Output", c.outputRoute())
                     row("Output rate", "\(Int(c.engine.outputSampleRate)) Hz")
-                    if let src = c.current?.sourceInfo {
+                }
+                if let src = c.current?.sourceInfo {
+                    block {
                         section("Source file")
                         row("Codec", src.codec)
                         row("Sample rate", "\(Int(src.sampleRate)) Hz")
@@ -193,7 +200,6 @@ struct NerdPanel: View {
                         row("Size", String(format: "%.1f MB", Double(src.bytes) / 1e6))
                     }
                 }
-                .font(.caption2)
 
                 details
             }
@@ -204,8 +210,7 @@ struct NerdPanel: View {
 
     @ViewBuilder private var details: some View {
         if c.showDetails, let song = c.current, let info = song.info[c.trial.mapping[slot]] {
-            Divider()
-            Group {
+            block {
                 section("Encoding of \(letters[slot]) (revealed)")
                 row("Codec", info.codec)
                 row("Container", info.container)
@@ -216,8 +221,16 @@ struct NerdPanel: View {
                 row("Size", String(format: "%.2f MB", Double(info.bytes) / 1e6))
                 row("Duration", String(format: "%.0f s", info.seconds))
             }
-            .font(.caption2)
         }
+    }
+
+    /// A few big focus stops (not one per row), so scrolling the panel takes few presses.
+    private func block<C: View>(@ViewBuilder _ content: () -> C) -> some View {
+        VStack(alignment: .leading, spacing: 6) { content() }
+            .font(.caption2)
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .focusable()
     }
 
     private func section(_ t: String) -> some View {
@@ -226,6 +239,5 @@ struct NerdPanel: View {
 
     private func row(_ k: String, _ v: String) -> some View {
         HStack { Text(k).foregroundStyle(.secondary); Spacer(); Text(v).lineLimit(1).minimumScaleFactor(0.6) }
-            .focusable()    // each row can take focus, so the remote can scroll the panel row by row
     }
 }
