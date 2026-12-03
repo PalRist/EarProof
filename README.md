@@ -6,6 +6,14 @@ EarProof is a small, single-purpose tvOS app written in SwiftUI with no third-pa
 
 > Status: pre-release. Built for tvOS 27. Not yet tested on every Apple TV model.
 
+## Screenshots
+
+| Pick songs | Listen and rank |
+| --- | --- |
+| ![Pick songs: your sitting panel, search, genre and mood browsing, and shelves of songs](screenshots/01-pick-songs.png) | ![Listen and rank: four hidden versions A to D, each with its own rank button](screenshots/02-listening.png) |
+| **Live analyser** | **Results** |
+| ![Analyser: live spectrum, levels and playback details](screenshots/03-analyser.png) | ![Results: score gauge, where your hearing stops, hit rate per quality and confusion grid](screenshots/04-results.png) |
+
 ## How the test stays fair
 
 - **One source per song.** All four versions come from the same lossless FLAC. The Apple TV makes the lossy versions itself, with the same fixed AAC encoder settings every time (Apple's AAC-LC, constant bitrate, maximum quality, stereo).
