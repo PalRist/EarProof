@@ -1,7 +1,7 @@
 # EarProof – App Store submission
 
 ## Done in the project
-- tvOS 27 minimum, bundle ID `com.earproof.app`, version 1.0 (build 1)
+- tvOS 27 minimum, bundle ID `com.palsearproof.app`, version 1.0 (build 1)
 - App icon (layered, 1280×768 + 400×240) and Top Shelf images
 - `PrivacyInfo.xcprivacy`: no tracking, no data collected; declares UserDefaults (CA92.1), file timestamps (C617.1), system boot time (35F9.1)
 - `ITSAppUsesNonExemptEncryption = false` (HTTPS and SHA-256 only)
@@ -11,7 +11,7 @@
 
 ## You need to do
 1. **Team ID.** Put `DEVELOPMENT_TEAM = XXXXXXXXXX` in `Secrets.xcconfig`, run `xcodegen generate`.
-2. **App Store Connect → create the app.** Name `EarProof` (taken names are refused there), platform tvOS, bundle ID `com.earproof.app`. Register the ID with the **iCloud** capability (key-value storage).
+2. **App Store Connect → create the app.** Name `EarProof` (taken names are refused there), platform tvOS, bundle ID `com.palsearproof.app`. Register the ID with the **iCloud** capability (key-value storage).
 3. **Archive and upload.** Xcode → Product → Archive → Distribute App → App Store Connect.
 4. **Privacy policy URL** (required). One page is enough: no accounts, no analytics, no data collected; Jamendo's API is contacted for song search and download; results stay on the device and in the user's iCloud.
 5. **Screenshots** 1920×1080 (1–10): pick songs, listening, score dashboard, analyser. Take them in the tvOS simulator.
