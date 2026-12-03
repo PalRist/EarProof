@@ -144,7 +144,7 @@ struct SongDetail: View {
             Text("Listening time \(trial.listenSeconds) s · \(trial.switches) switches")
             if let k = trial.measuredKbps, let g = trial.gainDB {
                 ForEach(0..<4, id: \.self) { i in
-                    Text("\(["A", "B", "C", "D"][i]): \(trial.mapping[i] == .lossless ? "FLAC (lossless)" : "AAC measured \(k[i]) kbps"), level gain \(String(format: "%+.2f", g[i])) dB")
+                    Text("\(["A", "B", "C", "D"][i]): \(trial.mapping[i] == .lossless ? "FLAC (lossless)" : "MP3 measured \(k[i]) kbps"), level gain \(String(format: "%+.2f", g[i])) dB")
                         .font(.caption).monospacedDigit()
                 }
             }

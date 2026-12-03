@@ -225,7 +225,7 @@ final class SittingController {
     /// Rank button under a tile: next quality not used by another tile
     /// (Lossless -> 320 -> 256 -> 128 -> unlabelled). Never changes the sound.
     func cycleLabel(tile: Int) {
-        let order: [Tier?] = [.lossless, .aac320, .aac256, .aac128, nil]
+        let order: [Tier?] = [.lossless, .mp3_320, .mp3_256, .mp3_128, nil]
         let used = Set(trials[index].labels.enumerated().filter { $0.offset != tile }.compactMap { $0.element })
         var pos = order.firstIndex { $0 == trials[index].labels[tile] } ?? 4
         for _ in 0..<5 {

@@ -2,6 +2,7 @@ import Foundation
 import AVFoundation
 import Accelerate
 import CryptoKit
+import LAMEEncoder
 
 struct TrackInfo {
     let codec: String
@@ -82,9 +83,10 @@ enum SongPreparer {
             if srcRate >= 44_100, looksLossy(src) { throw PrepError.lossySource }
 
             // 2. one resample to <= 48 kHz; mono/multichannel -> stereo
-            let rate = min(srcRate, 48_000)
+            // MP3 supports 32, 44.1 and 48 kHz: anything else is resampled once, for every version alike.
+            let rate: Double = srcRate > 48_000 ? 48_000 : (srcRate >= 32_000 ? srcRate : 44_100)
             var lossless = source
-            if srcRate > 48_000 || srcChannels != 2 {
+            if rate != srcRate || srcChannels != 2 {
                 lossless = dir.appendingPathComponent("lossless.m4a")
                 try convert(from: source, to: lossless, rate: rate,
                             settings: [AVFormatIDKey: kAudioFormatAppleLossless, AVSampleRateKey: rate,
@@ -92,13 +94,13 @@ enum SongPreparer {
             }
             progress(0.4)
 
-            // 3. fixed AAC profile, three bitrates in parallel
+            // 3. fixed LAME MP3 profile, three bitrates in parallel
             var files: [Tier: URL] = [.lossless: lossless]
             try await withThrowingTaskGroup(of: (Tier, URL).self) { g in
                 for tier in Tier.lossy {
                     g.addTask {
-                        let out = dir.appendingPathComponent("\(tier.rawValue).m4a")
-                        try convert(from: lossless, to: out, rate: rate, settings: aacSettings(rate: rate, bitrate: tier.bitrate!))
+                        let out = dir.appendingPathComponent("\(tier.rawValue).mp3")
+                        try encodeMP3(from: lossless, to: out, rate: rate, kbps: tier.bitrate! / 1000)
                         return (tier, out)
                     }
                 }
@@ -145,19 +147,45 @@ enum SongPreparer {
 
     // MARK: encode
 
-    static func aacSettings(rate: Double, bitrate: Int) -> [String: Any] {
-        [AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: rate, AVNumberOfChannelsKey: 2,
-         AVEncoderBitRateKey: bitrate, AVEncoderBitRateStrategyKey: AVAudioBitRateStrategy_Constant,
-         AVEncoderAudioQualityKey: AVAudioQuality.max.rawValue]
+    /// The fixed MP3 profile: LAME, constant bitrate, quality 0 (best), joint stereo, no Xing/LAME tag.
+    /// Input is decoded to stereo float at `rate`, exactly like every other version.
+    static func encodeMP3(from: URL, to: URL, rate: Double, kbps: Int) throws {
+        guard let lame = lame_init() else { throw PrepError.decode("LAME init failed") }
+        defer { lame_close(lame) }
+        lame_set_in_samplerate(lame, Int32(rate))
+        lame_set_out_samplerate(lame, Int32(rate))
+        lame_set_num_channels(lame, 2)
+        lame_set_mode(lame, JOINT_STEREO)
+        lame_set_VBR(lame, vbr_off)
+        lame_set_brate(lame, Int32(kbps))
+        lame_set_quality(lame, 0)
+        lame_set_bWriteVbrTag(lame, 0)
+        lame_set_write_id3tag_automatic(lame, 0)
+        guard lame_init_params(lame) >= 0 else { throw PrepError.decode("LAME rejected the settings") }
+
+        FileManager.default.createFile(atPath: to.path, contents: nil)
+        let out = try FileHandle(forWritingTo: to)
+        defer { try? out.close() }
+        var mp3 = [UInt8](repeating: 0, count: 1_440_000 + 7200)
+
+        try forEachStereoBuffer(from: from, rate: rate) { buf in
+            let n = Int32(buf.frameLength)
+            guard n > 0, let ch = buf.floatChannelData else { return }
+            let size = Int32(1.25 * Double(n) + 7200)
+            let written = lame_encode_buffer_ieee_float(lame, ch[0], ch[1], n, &mp3, size)
+            if written < 0 { throw PrepError.decode("MP3 encode error \(written)") }
+            if written > 0 { try out.write(contentsOf: mp3[0..<Int(written)]) }
+        }
+        let tail = lame_encode_flush(lame, &mp3, Int32(mp3.count))
+        if tail > 0 { try out.write(contentsOf: mp3[0..<Int(tail)]) }
     }
 
-    /// Decode `from`, convert to stereo float at `rate`, write with `settings`.
-    static func convert(from: URL, to: URL, rate: Double, settings: [String: Any]) throws {
+    /// Decode `from` and hand over stereo float buffers at `rate` (max-quality resampler if needed).
+    static func forEachStereoBuffer(from: URL, rate: Double, _ body: (AVAudioPCMBuffer) throws -> Void) throws {
         let inFile = try AVAudioFile(forReading: from)
         let outFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, channels: 2, interleaved: false)!
         guard let conv = AVAudioConverter(from: inFile.processingFormat, to: outFormat) else { throw PrepError.decode("converter") }
         conv.sampleRateConverterQuality = AVAudioQuality.max.rawValue
-        let out = try AVAudioFile(forWriting: to, settings: settings, commonFormat: .pcmFormatFloat32, interleaved: false)
         let inCap: AVAudioFrameCount = 16_384
         let inBuf = AVAudioPCMBuffer(pcmFormat: inFile.processingFormat, frameCapacity: inCap)!
         let outBuf = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: 32_768)!
@@ -172,9 +200,15 @@ enum SongPreparer {
                 return inBuf
             }
             if let err { throw PrepError.decode(err.localizedDescription) }
-            if outBuf.frameLength > 0 { try out.write(from: outBuf) }
+            if outBuf.frameLength > 0 { try body(outBuf) }
             if status == .endOfStream || status == .error || status == .inputRanDry { done = true }
         }
+    }
+
+    /// Decode `from`, convert to stereo float at `rate`, write with `settings` (used for ALAC).
+    static func convert(from: URL, to: URL, rate: Double, settings: [String: Any]) throws {
+        let out = try AVAudioFile(forWriting: to, settings: settings, commonFormat: .pcmFormatFloat32, interleaved: false)
+        try forEachStereoBuffer(from: from, rate: rate) { try out.write(from: $0) }
     }
 
     // MARK: analysis
@@ -194,13 +228,13 @@ enum SongPreparer {
         let sd = f.fileFormat.streamDescription.pointee
         let codec: String
         switch sd.mFormatID {
-        case kAudioFormatMPEG4AAC: codec = "AAC-LC"
+        case kAudioFormatMPEGLayer3: codec = "MP3 (LAME)"
         case kAudioFormatAppleLossless: codec = "Apple Lossless (ALAC)"
         case kAudioFormatFLAC: codec = "FLAC"
         default: codec = "\(sd.mFormatID)"
         }
         let ext = url.pathExtension.lowercased()
-        let container = ext == "m4a" ? "MPEG-4 (.m4a)" : ext.uppercased()
+        let container = ext == "m4a" ? "MPEG-4 (.m4a)" : (ext == "mp3" ? "MPEG audio (.mp3)" : ext.uppercased())
         let seconds = Double(f.length) / f.fileFormat.sampleRate
         let bytes = (try FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
         let payload = (try? audioPayloadBytes(url)) ?? Double(bytes)

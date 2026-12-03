@@ -2,7 +2,7 @@
 
 **A blind listening test for Apple TV. Can you really hear the difference between lossless and compressed audio?**
 
-EarProof is a small, single-purpose tvOS app written in SwiftUI with no third-party dependencies. You pick songs, then listen to each one in four hidden versions: the lossless original and three AAC encodes at 320, 256 and 128 kbps. You switch between versions A, B, C and D while the song keeps playing, and rank them. Your answers stay hidden until the end, where a gauge shows your score, the exact chance of getting it by guessing, and where your hearing stops.
+EarProof is a small, single-purpose tvOS app written in SwiftUI. Its only third-party code is the [LAME](https://lame.sourceforge.io) MP3 encoder (LGPL), built as a separate framework. You pick songs, then listen to each one in four hidden versions: the lossless original and three MP3 encodes at 320, 256 and 128 kbps. You switch between versions A, B, C and D while the song keeps playing, and rank them. Your answers stay hidden until the end, where a gauge shows your score, the exact chance of getting it by guessing, and where your hearing stops.
 
 > Status: pre-release. Built for tvOS 27. Not yet tested on every Apple TV model.
 
@@ -16,7 +16,7 @@ EarProof is a small, single-purpose tvOS app written in SwiftUI with no third-pa
 
 ## How the test stays fair
 
-- **One source per song.** All four versions come from the same lossless FLAC. The Apple TV makes the lossy versions itself, with the same fixed AAC encoder settings every time (Apple's AAC-LC, constant bitrate, maximum quality, stereo).
+- **One source per song.** All four versions come from the same lossless FLAC. The Apple TV makes the lossy versions itself, with the same fixed encoder settings every time (LAME MP3, constant bitrate, quality 0, joint stereo).
 - **Level-matched.** Each version's loudness is measured over the whole song and matched to the lossless one. This is always on, because louder sounds better.
 - **Sample-aligned.** Versions are aligned by cross-correlation, so switching changes the sound and never the timing. A song that can't be aligned cleanly is refused.
 - **Bitrate-checked.** Each encode's measured bitrate must be within 2% of its target before the test starts.
@@ -47,7 +47,7 @@ No accounts, no analytics, no tracking, no backend. See [docs/privacy-policy.md]
 
 ## Requirements
 
-- Xcode 27 and the tvOS 27 SDK
+- Xcode 27 and the tvOS 27 SDK (the LAME source is included in `ThirdParty/`; nothing to install)
 - [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`)
 - A free Jamendo developer client ID: <https://devportal.jamendo.com>
 
@@ -94,6 +94,10 @@ The app icon is drawn in code: edit `scripts/generate-app-icon.swift` and run it
 - Files sent from a phone are kept in the app's cache, so tvOS may delete them when storage runs low.
 - Some Jamendo tracks are licensed "no derivatives". EarProof makes temporary lossy copies on your device for a private listening test and never shares them.
 
+## Third-party code
+
+- **LAME 3.100** (MP3 encoder), in `ThirdParty/lame-3.100`, licensed under the LGPL. It is built as its own dynamic framework (`LAMEEncoder.framework`) and embedded in the app, so it can be replaced with a modified build. Source and licence: [`ThirdParty/lame-3.100/COPYING`](ThirdParty/lame-3.100/COPYING). The build configuration (`config.h`) is hand-written. Upstream: <https://lame.sourceforge.io>.
+
 ## License
 
-Source code: [Mozilla Public License 2.0](LICENSE). In short, you may use, modify and ship it, including in closed-source and App Store apps. If you change a file from this project and distribute the result, you must share your changes to that file under the MPL. The "EarProof" name and icon are not licensed for reuse in forks. Music remains under each artist's Creative Commons licence.
+Source code (except `ThirdParty/`): [Mozilla Public License 2.0](LICENSE). In short, you may use, modify and ship it, including in closed-source and App Store apps. If you change a file from this project and distribute the result, you must share your changes to that file under the MPL. The "EarProof" name and icon are not licensed for reuse in forks. Music remains under each artist's Creative Commons licence.

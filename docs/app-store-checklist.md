@@ -28,7 +28,7 @@ EarProof is a blind listening test for your living room. Pick songs from Jamendo
 • Live analyser to see the sound change  
 • Genre and mood browsing, plus your own FLAC files  
 • No account, no ads, no tracking  
-**Keywords** lossless,flac,hearing test,audio,blind test,abx,bitrate,aac,hi-fi,audiophile,headphones  
+**Keywords** lossless,flac,hearing test,audio,blind test,abx,bitrate,mp3,hi-fi,audiophile,headphones  
 **Category** Music (secondary: Utilities)  
 **Age rating** 4+  
 **Price** Free
@@ -43,6 +43,7 @@ Data collection: **No data collected**. Tracking: **No**.
 - Audio is processed on device. Songs are downloaded over HTTPS from Jamendo.
 
 ## Risks to check before you submit
+- **LAME is LGPL.** It ships as a separate dynamic framework with its licence text and source in the public repo, which is the usual way to meet the LGPL on the App Store. Mention LAME in the app (Settings → About does). If you want certainty, ask a lawyer about LGPL and App Store terms.
 - **Creative Commons "ND" tracks** (no derivatives): the app makes temporary lossy copies on device for a private listening test and never shares them. This looks like personal use, but check Jamendo's terms.
 - **Local network prompt** appears the first time "Add my files" opens. Keep the review note above in the submission.
 - **iCloud**: without the capability on the App ID, history is kept locally only (the code falls back), but signing may fail until the capability is added.

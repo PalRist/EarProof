@@ -34,6 +34,8 @@ struct SettingsView: View {
                     LabeledContent("Version", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")
                     Text("Music comes from Jamendo and is licensed under Creative Commons. The artist and licence of each song are shown when you pick it and in your results.")
                         .font(.callout).foregroundStyle(.secondary)
+                    Text("MP3 encoding by LAME 3.100 (lame.sourceforge.io), licensed under the GNU LGPL. Source is included with EarProof's public code on GitHub.")
+                        .font(.callout).foregroundStyle(.secondary)
                     Text("EarProof has no account, no ads and no analytics. Your results stay on this Apple TV and in your own iCloud.")
                         .font(.callout).foregroundStyle(.secondary)
                 }

@@ -73,7 +73,7 @@ struct SittingStats {
 
     /// For neighbouring pairs (better, worse): share of songs where the better was put higher.
     var pairs: [(better: Tier, worse: Tier, share: Double)] {
-        let defs: [(Tier, Tier)] = [(.aac256, .aac128), (.aac320, .aac256), (.lossless, .aac320)]
+        let defs: [(Tier, Tier)] = [(.mp3_256, .mp3_128), (.mp3_320, .mp3_256), (.lossless, .mp3_320)]
         return defs.map { better, worse in
             var ok = 0
             for t in ranked {

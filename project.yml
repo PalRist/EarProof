@@ -12,17 +12,46 @@ configFiles:
   TestFlight: Config/TestFlight.xcconfig
   Release: Config/Release.xcconfig
 targets:
+  # LAME (LGPL) MP3 encoder, built as a separate dynamic framework so it stays replaceable.
+  LAME:
+    type: framework
+    platform: tvOS
+    sources:
+      - path: ThirdParty/lame-3.100/libmp3lame
+        headerVisibility: project
+      - path: ThirdParty/lame-3.100/include/lame.h
+        headerVisibility: public
+      - path: ThirdParty/LAMEEncoder/LAMEEncoder.h
+        headerVisibility: public
+    settings:
+      base:
+        PRODUCT_NAME: LAMEEncoder
+        PRODUCT_BUNDLE_IDENTIFIER: com.palsearproof.lame
+        GENERATE_INFOPLIST_FILE: YES
+        DEFINES_MODULE: YES
+        SKIP_INSTALL: YES
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: $(DEVELOPMENT_TEAM)
+        HEADER_SEARCH_PATHS: "$(SRCROOT)/ThirdParty/lame-3.100 $(SRCROOT)/ThirdParty/lame-3.100/include $(SRCROOT)/ThirdParty/lame-3.100/libmp3lame"
+        GCC_PREPROCESSOR_DEFINITIONS: "HAVE_CONFIG_H=1 LAME_LIBRARY_BUILD=1 $(inherited)"
+        GCC_WARN_INHIBIT_ALL_WARNINGS: YES
+        CLANG_WARN_STRICT_PROTOTYPES: NO
+        MARKETING_VERSION: "3.100"
+        CURRENT_PROJECT_VERSION: "1"
   EarProof:
     type: application
     platform: tvOS
     sources: [EarProof]
+    dependencies:
+      - target: LAME
+        embed: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.palsearproof.app
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "3"
         MARKETING_VERSION: "1.0"
-        CURRENT_PROJECT_VERSION: "1"
+        CURRENT_PROJECT_VERSION: "2"
         CODE_SIGN_STYLE: Automatic
         DEVELOPMENT_TEAM: $(DEVELOPMENT_TEAM)
         CODE_SIGN_ENTITLEMENTS: EarProof/EarProof.entitlements

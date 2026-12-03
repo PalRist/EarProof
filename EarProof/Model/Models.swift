@@ -1,24 +1,24 @@
 import Foundation
 
 enum Tier: String, Codable, CaseIterable, Hashable {
-    case lossless, aac320, aac256, aac128
+    case lossless, mp3_320, mp3_256, mp3_128
 
     /// 1 = best.
     var rank: Int {
         switch self {
         case .lossless: 1
-        case .aac320: 2
-        case .aac256: 3
-        case .aac128: 4
+        case .mp3_320: 2
+        case .mp3_256: 3
+        case .mp3_128: 4
         }
     }
 
     var title: String {
         switch self {
         case .lossless: "Lossless"
-        case .aac320: "320"
-        case .aac256: "256"
-        case .aac128: "128"
+        case .mp3_320: "320"
+        case .mp3_256: "256"
+        case .mp3_128: "128"
         }
     }
 
@@ -26,18 +26,18 @@ enum Tier: String, Codable, CaseIterable, Hashable {
     var bitrate: Int? {
         switch self {
         case .lossless: nil
-        case .aac320: 320_000
-        case .aac256: 256_000
-        case .aac128: 128_000
+        case .mp3_320: 320_000
+        case .mp3_256: 256_000
+        case .mp3_128: 128_000
         }
     }
 
-    static let lossy: [Tier] = [.aac320, .aac256, .aac128]
+    static let lossy: [Tier] = [.mp3_320, .mp3_256, .mp3_128]
 }
 
-/// Bump when the fixed AAC profile changes.
-let encoderProfileVersion = 1
-let encoderProfileDescription = "Apple AAC-LC (AVAudioConverter), constant bitrate, max quality, stereo, 128/256/320 kbps"
+/// Bump when the fixed MP3 profile changes.
+let encoderProfileVersion = 2
+let encoderProfileDescription = "LAME MP3 3.100, constant bitrate, quality 0 (best), joint stereo, 128/256/320 kbps"
 
 struct SongRef: Codable, Hashable, Identifiable {
     let jamendoID: String
