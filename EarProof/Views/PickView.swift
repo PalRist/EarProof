@@ -37,30 +37,35 @@ struct PickView: View {
     var body: some View {
         @Bindable var c = c
         NavigationStack {
-            HStack(alignment: .top, spacing: 50) {
+            // Full screen, no margins: the panel is flush left, the shelves fill the rest
+            // and are clipped at the panel's edge (they never scroll over it).
+            HStack(alignment: .top, spacing: 0) {
                 sittingPanel
-                    .frame(width: 480)
+                    .frame(width: panelWidth)
                     .frame(maxHeight: .infinity)
                     .focusSection()
 
-                // Right: browse
                 VStack(alignment: .leading, spacing: 20) {
-                    browseBar.focusSection()
+                    browseBar
+                        .padding(.leading, gutter).padding(.trailing, edge).padding(.top, edge)
+                        .focusSection()
                     ScrollView {
                         VStack(alignment: .leading, spacing: 36) {
-                            if let message { Text(message).foregroundStyle(.secondary) }
-                            if searching { HStack { ProgressView(); Text("Searching…") } }
+                            if let message { Text(message).foregroundStyle(.secondary).padding(.leading, gutter) }
+                            if searching { HStack { ProgressView(); Text("Searching…") }.padding(.leading, gutter) }
                             if !results.isEmpty { shelf("Results for “\(query)”", results) }
                             if let tagTitle { shelf(tagTitle, tagTracks) }
                             if !c.local.tracks.isEmpty { shelf("My files", c.local.tracks) }
                             shelf(JamendoClient.playlistTitle, popular)
                             if !c.selected.isEmpty { shelf("Selected (\(c.selected.count))", c.selected, preview: false) }
                         }
+                        .padding(.bottom, edge)
                     }
+                    .scrollClipDisabled()
                 }
-                .frame(maxWidth: .infinity)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
-            .padding(60)
+            .ignoresSafeArea()
             .task { await loadPopular() }
             .task { await c.local.reload() }
             .fullScreenCover(item: $active, onDismiss: { Task { await c.local.reload() } }) { sheet in
@@ -85,6 +90,11 @@ struct PickView: View {
     }
 
     private let barHeight: CGFloat = 56
+    /// Width of the sitting panel (it starts at the screen edge) and the gap before the shelves.
+    private let panelWidth: CGFloat = 600
+    private let gutter: CGFloat = 40
+    /// Breathing room kept for content that must stay readable at the screen edge.
+    private let edge: CGFloat = 60
 
     /// Full-width, single-line label so no button text is ever cut off.
     private func wide(_ title: String, _ icon: String) -> some View {
@@ -115,8 +125,10 @@ struct PickView: View {
             Button { preview.stop(); c.requestStart() } label: { wide("Start listening", "play.fill") }
                 .disabled(c.selected.isEmpty)
         }
-        .padding(36)
-        .background(.black.opacity(0.25), in: RoundedRectangle(cornerRadius: 28))
+        .padding(.leading, 90).padding(.trailing, 40)
+        .padding(.vertical, edge)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(.black.opacity(0.25))
     }
 
     /// Right: search and browse controls.
@@ -141,7 +153,7 @@ struct PickView: View {
 
     private func shelf(_ title: String, _ tracks: [Track], preview: Bool = true) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(title).font(.title3.bold())
+            Text(title).font(.title3.bold()).padding(.leading, gutter)
             ScrollView(.horizontal) {
                 LazyHStack(alignment: .top, spacing: 36) {
                     ForEach(tracks) { t in
@@ -150,7 +162,9 @@ struct PickView: View {
                     }
                 }.padding(.vertical, 24)
             }
-            .scrollClipDisabled()
+            // The scroll view ends at the panel, so tiles are clipped there.
+            .contentMargins(.leading, gutter, for: .scrollContent)
+            .contentMargins(.trailing, edge, for: .scrollContent)
         }
     }
 

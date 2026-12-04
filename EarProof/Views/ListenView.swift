@@ -65,6 +65,7 @@ struct ListenView: View {
                             Button { c.revealDetails() } label: { Label("Reveal encoding", systemImage: "eye").lineLimit(1) }
                         }
                     }
+                    .focusSection()
                     HStack(spacing: 24) {
                         Button { c.previous() } label: { Label("Previous", systemImage: "chevron.left").lineLimit(1) }
                             .disabled(!c.hasPrevious)
@@ -73,6 +74,9 @@ struct ListenView: View {
                             .disabled(!c.canNext)
                         Button(role: .destructive) { confirmExit = true } label: { Label("Exit", systemImage: "xmark.circle").lineLimit(1) }
                     }
+                    // Own focus section: moving down from Analyser lands on the nearest enabled button
+                    // (e.g. Skip when Previous is disabled) instead of finding nothing straight below.
+                    .focusSection()
                 }
                 .fixedSize(horizontal: false, vertical: true)
                 .focusSection()
