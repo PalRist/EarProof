@@ -3,6 +3,10 @@ import SwiftUI
 struct RevealView: View {
     @Environment(SittingController.self) private var c
     @State private var detail: SongTrial?
+    @FocusState private var focus: RevealFocus?
+    @State private var lastRow: String?
+
+    private enum RevealFocus: Hashable { case sameSongs, newSitting, song(String) }
 
     var body: some View {
         if let sitting = c.finished {
@@ -17,7 +21,7 @@ struct RevealView: View {
                                  ? String(format: "White mark: score needed to beat guessing (%.0f)", stats.threshold)
                                  : "Rank at least \(Scoring.minSongsForVerdict) songs for a verdict and a mark to beat.")
                                 .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                            Text(verdict(stats)).font(.title3.bold()).multilineTextAlignment(.center).focusable()
+                            Text(verdict(stats)).font(.title3.bold()).multilineTextAlignment(.center)
                             VStack(spacing: 20) { actions }
                         }
                         .frame(width: 620)
@@ -25,9 +29,9 @@ struct RevealView: View {
 
                         // Right: statistics
                         VStack(alignment: .leading, spacing: 36) {
-                            pairsBlock(stats).focusable()
-                            hitBlock(stats).focusable()
-                            confusionBlock(stats).focusable()
+                            pairsBlock(stats)
+                            hitBlock(stats)
+                            confusionBlock(stats)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .focusSection()
@@ -37,7 +41,9 @@ struct RevealView: View {
                     VStack(alignment: .leading, spacing: 12) {
                         Text("Songs (\(sitting.songs.count))").font(.title3.bold())
                         ForEach(sitting.songs) { t in
-                            Button { detail = t } label: { songRow(t) }.buttonStyle(.plain)
+                            Button { lastRow = t.id; detail = t } label: { songRow(t) }
+                                .buttonStyle(SongRowStyle())
+                                .focused($focus, equals: .song(t.id))
                         }
                     }
                     .focusSection()
@@ -46,12 +52,19 @@ struct RevealView: View {
                 }.padding(60)
             }
             .sheet(item: $detail) { SongDetail(trial: $0) }
+            // Land on an action (not on a dead text block) and come back to the row you opened.
+            .onAppear { focus = .sameSongs }
+            .onChange(of: detail == nil) { _, closed in
+                if closed, let id = lastRow { focus = .song(id) }
+            }
         }
     }
 
     @ViewBuilder private var actions: some View {
-            Button { c.sameSongsAgain() } label: { Label("Restart with same songs", systemImage: "arrow.counterclockwise") }
-            Button { c.newSitting() } label: { Label("Restart", systemImage: "music.note.list") }
+            Button { c.sameSongsAgain() } label: { Label("Restart with same songs", systemImage: "arrow.counterclockwise").frame(maxWidth: .infinity) }
+                .focused($focus, equals: .sameSongs)
+            Button { c.newSitting() } label: { Label("Restart", systemImage: "music.note.list").frame(maxWidth: .infinity) }
+                .focused($focus, equals: .newSitting)
     }
 
     private func verdict(_ s: SittingStats) -> String {
@@ -135,8 +148,29 @@ struct RevealView: View {
     private func short(_ t: Tier) -> String { t == .lossless ? "L" : String(t.title) }
 }
 
+/// Plain row that visibly lifts and lights up when focused.
+struct SongRowStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        RowBody(configuration: configuration)
+    }
+
+    private struct RowBody: View {
+        let configuration: ButtonStyleConfiguration
+        @Environment(\.isFocused) private var focused
+        var body: some View {
+            configuration.label
+                .background(.white.opacity(focused ? 0.22 : 0), in: RoundedRectangle(cornerRadius: 12))
+                .scaleEffect(focused ? 1.02 : 1)
+                .shadow(radius: focused ? 12 : 0)
+                .animation(.easeOut(duration: 0.15), value: focused)
+                .opacity(configuration.isPressed ? 0.8 : 1)
+        }
+    }
+}
+
 struct SongDetail: View {
     let trial: SongTrial
+    @Environment(\.dismiss) private var dismiss
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text(trial.song.title).font(.title.bold())
@@ -155,6 +189,7 @@ struct SongDetail: View {
             else if trial.nerdInfoViewed == true { Text("Live analyser was viewed during this song.").font(.caption).foregroundStyle(.orange) }
             if let sha = trial.song.flacSHA256 { Text("FLAC SHA-256 \(sha)").font(.caption2) }
             if let n = trial.note { Text(n) }
+            Button("Close") { dismiss() }.padding(.top, 20)
         }.padding(60)
     }
 }
