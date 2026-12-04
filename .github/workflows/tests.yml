@@ -1,0 +1,31 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  # Scoring, MP3 encode, alignment, level matching and history, as a macOS command-line tool.
+  logic:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run checks
+        run: scripts/run-tests.sh
+
+  # Does the tvOS app still build? Needs the tvOS 27 SDK, which a hosted runner may not have yet,
+  # so a failure here is reported but does not fail the workflow.
+  tvos-build:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate project and build
+        run: |
+          xcodegen generate
+          xcodebuild -project EarProof.xcodeproj -scheme EarProof \
+            -destination 'generic/platform=tvOS Simulator' CODE_SIGNING_ALLOWED=NO build

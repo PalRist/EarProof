@@ -42,8 +42,8 @@ try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: tr
 defer { try? FileManager.default.removeItem(at: dir) }
 
 /// Noise-like "music": filtered noise plus a few tones, 12 s stereo, starts loud.
-func makeSource(seconds: Double) throws -> URL {
-    let url = dir.appendingPathComponent("source-\(Int(seconds)).caf")
+func makeSource(seconds: Double, amplitude: Float = 1, leadingSilence: Double = 0, tonalOnly: Bool = false) throws -> URL {
+    let url = dir.appendingPathComponent("source-\(Int(seconds))-\(UUID().uuidString.prefix(6)).caf")
     let fmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, channels: 2, interleaved: false)!
     let n = AVAudioFrameCount(seconds * rate)
     let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: n)!
@@ -55,7 +55,8 @@ func makeSource(seconds: Double) throws -> URL {
         for c in 0..<2 {
             lp[c] = 0.7 * lp[c] + 0.3 * rng.next()
             let tones = 0.15 * sinf(2 * .pi * 220 * t) + 0.1 * sinf(2 * .pi * (1000 + 37 * Float(c)) * t) + 0.05 * sinf(2 * .pi * 5000 * t)
-            buf.floatChannelData![c][i] = 0.5 * lp[c] + tones
+            let v = tonalOnly ? 0.4 * sinf(2 * .pi * 220 * t) + 0.2 * sinf(2 * .pi * 440 * t) : 0.5 * lp[c] + tones
+            buf.floatChannelData![c][i] = Double(t) < leadingSilence ? 0 : v * amplitude
         }
     }
     let f = try AVAudioFile(forWriting: url, settings: [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: rate,
@@ -120,6 +121,54 @@ do {
     check(refusedOther, "an unrelated file is refused")
 } catch {
     check(false, "unexpected error: \(error)")
+}
+
+// MARK: scoring speed (the results screen computes this on every render)
+do {
+    let t = Date()
+    _ = Scoring.thresholdScore(songs: 199)
+    check(Date().timeIntervalSince(t) < 1.0, "threshold for 199 songs computes in under a second")
+}
+
+// MARK: history store
+do {
+    func sitting(_ minutes: Int, id: UUID = UUID()) -> Sitting {
+        Sitting(id: id, date: Date(timeIntervalSince1970: 1_700_000_000 + Double(minutes) * 60), encoderProfile: 1,
+                songs: [SongTrial(song: SongRef(jamendoID: "x\(minutes)", title: "t", artist: "a", licence: "l", flacSHA256: nil), mapping: Tier.allCases)],
+                outputNote: nil)
+    }
+    HistoryStore.reset()
+    check(HistoryStore.load().isEmpty, "history starts empty")
+    let a = sitting(1), b = sitting(2)
+    HistoryStore.append(b); HistoryStore.append(a)
+    check(HistoryStore.load().map(\.id) == [a.id, b.id], "history is merged and ordered by date")
+    HistoryStore.append(a)
+    check(HistoryStore.load().count == 2, "the same sitting is never listed twice")
+    for m in 3...30 { HistoryStore.append(sitting(m)) }
+    let h = HistoryStore.load()
+    check(h.count == 20 && h.last?.songs.first?.song.jamendoID == "x30", "history keeps the newest 20")
+    HistoryStore.reset()
+    check(HistoryStore.load().isEmpty, "history reset empties it")
+}
+
+// MARK: awkward songs: align must either be right or refuse, never be wrong
+do {
+    func offset(of src: URL, label: String, expectExact: Bool) throws {
+        let ref = try AVAudioFile(forReading: src)
+        let out = dir.appendingPathComponent("awkward-\(UUID().uuidString.prefix(6)).mp3")
+        try SongPreparer.encodeMP3(from: src, to: out, rate: rate, kbps: 128)
+        let w = try SongPreparer.alignmentWindow(ref)
+        do {
+            let o = try SongPreparer.align(reference: ref, candidate: out, window: w)
+            check(o == 576, "\(label): offset is 576 (got \(o))")
+        } catch let why as AlignFailure {
+            check(!expectExact, "\(label): refused (\(why)) - acceptable only for songs that are truly ambiguous")
+        }
+    }
+    try offset(of: try makeSource(seconds: 12, amplitude: 0.01), label: "very quiet song", expectExact: true)
+    try offset(of: try makeSource(seconds: 12, leadingSilence: 5), label: "5 s silent intro", expectExact: true)
+    try offset(of: try makeSource(seconds: 120), label: "2 minute song", expectExact: true)
+    try offset(of: try makeSource(seconds: 12, tonalOnly: true), label: "pure tonal song", expectExact: false)
 }
 
 // Optional: real audio, e.g. scripts/run-tests.sh ~/Music/song.flac

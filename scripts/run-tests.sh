@@ -22,6 +22,7 @@ done
 swiftc ${SWIFT_OPT:--O} -swift-version 5 -I "$OUT/module" -Xcc -I"$LAME/include" \
     "$ROOT/EarProof/Model/Models.swift" "$ROOT/EarProof/Model/Scoring.swift" \
     "$ROOT/EarProof/Audio/SongPreparer.swift" "$ROOT/EarProof/Jamendo/JamendoClient.swift" \
+    "$ROOT/EarProof/App/Diag.swift" \
     "$ROOT/scripts/tests/main.swift" \
     "$OUT"/obj/*.o -o "$OUT/earproof-tests"
 "$OUT/earproof-tests" "$@"
