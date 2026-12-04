@@ -29,15 +29,28 @@ struct PreparedSong {
     let sourceInfo: TrackInfo
 }
 
+/// Why `SongPreparer.align` refused. Refusing is the safe outcome: a wrong offset would bias the test.
+enum AlignFailure: Error, CustomStringConvertible {
+    case tooShort, weakPeak, notSharp, ambiguous
+    var description: String {
+        switch self {
+        case .tooShort: "the song is too short to check."
+        case .weakPeak: "the versions do not match closely enough."
+        case .notSharp: "the match is not a single clean peak."
+        case .ambiguous: "the match is ambiguous (repetitive or tonal start)."
+        }
+    }
+}
+
 enum PrepError: LocalizedError {
-    case download, decode(String), lossySource, bitrate(Tier, Double), alignment(Tier)
+    case download, decode(String), lossySource, bitrate(Tier, Double), alignment(Tier, AlignFailure)
     var errorDescription: String? {
         switch self {
         case .download: "Download failed."
         case .decode(let m): "Audio error: \(m)"
         case .lossySource: "Source looks like it came from a lossy file."
         case .bitrate(let t, let b): "\(t.title) encoded at \(Int(b / 1000)) kbps, outside 2% of target."
-        case .alignment(let t): "Could not align \(t.title) to the sample."
+        case .alignment(let t, let why): "Could not align \(t.title) to the sample: \(why.description)"
         }
     }
 }
@@ -55,10 +68,12 @@ enum SongPreparer {
     }
 
     /// Whole pipeline for one song. `progress` is 0...1.
+    /// Cancelling the caller cancels the work (detached tasks don't inherit cancellation).
     static func prepare(_ track: Track, progress: @escaping @Sendable (Double) -> Void) async throws -> PreparedSong {
-        try await Task.detached(priority: .userInitiated) {
+        let work = Task.detached(priority: .userInitiated) { () throws -> PreparedSong in
             let fm = FileManager.default
             let dir = dir(for: track.id)
+            try Task.checkCancellation()
             try? fm.removeItem(at: dir)
             try fm.createDirectory(at: dir, withIntermediateDirectories: true)
 
@@ -72,6 +87,7 @@ enum SongPreparer {
                 try fm.moveItem(at: tmp, to: source)
             }
             progress(0.25)
+            try Task.checkCancellation()
             let sha = try sha256(of: source)
 
             let src: AVAudioFile
@@ -93,6 +109,7 @@ enum SongPreparer {
                                        AVNumberOfChannelsKey: 2, AVEncoderBitDepthHintKey: 24])
             }
             progress(0.4)
+            try Task.checkCancellation()
 
             // 3. fixed LAME MP3 profile, three bitrates in parallel
             var files: [Tier: URL] = [.lossless: lossless]
@@ -107,6 +124,7 @@ enum SongPreparer {
                 for try await (t, u) in g { files[t] = u }
             }
             progress(0.7)
+            try Task.checkCancellation()
 
             // 6. bitrate check
             var kbps: [Tier: Double] = [:]
@@ -120,29 +138,34 @@ enum SongPreparer {
             }
 
             // 4. align
+            try Task.checkCancellation()
             let ref = try AVAudioFile(forReading: lossless)
             var offsets: [Tier: Int] = [.lossless: 0]
             let window = try alignmentWindow(ref)
             for tier in Tier.lossy {
-                guard let o = try align(reference: ref, candidate: files[tier]!, window: window) else { throw PrepError.alignment(tier) }
-                offsets[tier] = o
+                do { offsets[tier] = try align(reference: ref, candidate: files[tier]!, window: window) }
+                catch let why as AlignFailure { throw PrepError.alignment(tier, why) }
             }
             progress(0.85)
+            try Task.checkCancellation()
 
             // 5. level-match to lossless
             var gains: [Tier: Float] = [.lossless: 1]
             let refRMS = try rms(of: lossless)
-            for tier in Tier.lossy {
+            for (n, tier) in Tier.lossy.enumerated() {
                 let r = try rms(of: files[tier]!)
                 gains[tier] = r > 0 ? Float(min(refRMS / r, 4)) : 1
+                progress(0.85 + 0.1 * Double(n + 1) / Double(Tier.lossy.count))
             }
-            progress(1)
+            try Task.checkCancellation()
 
+            defer { progress(1) }
             return PreparedSong(trackID: track.id, dir: dir, files: files, offsets: offsets, gains: gains,
                                 sampleRate: ref.processingFormat.sampleRate, frames: ref.length, sha256: sha, kbps: kbps,
                                 info: Dictionary(uniqueKeysWithValues: try files.map { ($0.key, try trackInfo($0.value)) }),
                                 sourceInfo: try trackInfo(source))
-        }.value
+        }
+        return try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
     }
 
     // MARK: encode
@@ -191,6 +214,7 @@ enum SongPreparer {
         let outBuf = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: 32_768)!
         var done = false
         while !done {
+            try Task.checkCancellation()
             var err: NSError?
             let status = conv.convert(to: outBuf, error: &err) { _, st in
                 if inFile.framePosition >= inFile.length { st.pointee = .endOfStream; return nil }
@@ -336,6 +360,9 @@ enum SongPreparer {
 
     // MARK: alignment
 
+    /// The best lag must beat the best distant lag by at least 5%.
+    static let alignMargin: Float = 0.95
+
     /// A loud-enough stretch near the start of the song to correlate on.
     static func alignmentWindow(_ ref: AVAudioFile) throws -> (start: AVAudioFramePosition, samples: [Float]) {
         let rate = Int(ref.processingFormat.sampleRate)
@@ -354,13 +381,14 @@ enum SongPreparer {
         return (AVAudioFramePosition(s), try readMono(ref, start: AVAudioFramePosition(s), count: len))
     }
 
-    /// Sample offset d so that candidate[i + d] ~= reference[i]; nil if the peak is not clean.
-    static func align(reference: AVAudioFile, candidate: URL, window: (start: AVAudioFramePosition, samples: [Float])) throws -> Int? {
+    /// Sample offset d so that candidate[i + d] ~= reference[i]. Throws `AlignFailure` unless the
+    /// peak is high, sharp and clearly better than every other lag.
+    static func align(reference: AVAudioFile, candidate: URL, window: (start: AVAudioFramePosition, samples: [Float])) throws -> Int {
         let lag = 8192
         let cand = try AVAudioFile(forReading: candidate)
         let ref = window.samples
         let region = try readMono(cand, start: window.start - AVAudioFramePosition(lag), count: ref.count + 2 * lag)
-        guard region.count >= ref.count + 2 * lag else { return nil }
+        guard !ref.isEmpty, region.count >= ref.count + 2 * lag else { throw AlignFailure.tooShort }
         let results = 2 * lag + 1
         var corr = [Float](repeating: 0, count: results)
         vDSP_conv(region, 1, ref, 1, &corr, 1, vDSP_Length(results), vDSP_Length(ref.count))
@@ -370,10 +398,15 @@ enum SongPreparer {
         var candE: Float = 0
         region.withUnsafeBufferPointer { p in vDSP_svesq(p.baseAddress! + Int(idx), 1, &candE, vDSP_Length(ref.count)) }
         let norm = peak / max((refE * candE).squareRoot(), 1e-12)
-        guard norm > 0.9 else { return nil }
+        guard norm > 0.9 else { throw AlignFailure.weakPeak }
         // peak must be a single clear sample, not a plateau
         let i = Int(idx)
-        guard i > 0, i < results - 1, corr[i] > corr[i - 1], corr[i] > corr[i + 1] else { return nil }
+        guard i > 0, i < results - 1, corr[i] > corr[i - 1], corr[i] > corr[i + 1] else { throw AlignFailure.notSharp }
+        // and clearly better than any other lag outside its own main lobe
+        let guardBand = 16
+        var runnerUp: Float = -.infinity
+        for k in 0..<results where abs(k - i) > guardBand { runnerUp = max(runnerUp, corr[k]) }
+        guard runnerUp < peak * alignMargin else { throw AlignFailure.ambiguous }
         return i - lag
     }
 }

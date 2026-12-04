@@ -40,7 +40,6 @@ final class SittingController {
 
     init() {
         phase = settings.effectiveClientID == nil ? .setup : .pick
-        engine.onEnd = { }
     }
 
     var client: JamendoClient? { settings.effectiveClientID.map(JamendoClient.init) }
@@ -83,6 +82,7 @@ final class SittingController {
         trials = chosen.map { SongTrial(song: $0.ref, mapping: Self.shuffledTiers()) }
         index = 0
         finished = nil
+        tasks.values.forEach { $0.cancel() }      // a restart must not leave the old run writing into the cache
         tasks = [:]; progressByIndex = [:]; ready = []
         outputNote = "Output: " + routeDescription()
         errorMessage = nil
@@ -111,7 +111,12 @@ final class SittingController {
         let track = tracks[i]
         let t = Task { [weak self] in
             let song = try await SongPreparer.prepare(track) { p in
-                Task { @MainActor in self?.progressByIndex[i] = p; if self?.index == i { self?.prepareProgress = p } }
+                Task { @MainActor in
+                    guard let self else { return }
+                    let p = max(p, self.progressByIndex[i] ?? 0)      // updates can arrive out of order
+                    self.progressByIndex[i] = p
+                    if self.index == i { self.prepareProgress = p }
+                }
             }
             await MainActor.run { _ = self?.ready.insert(i) }
             return song
@@ -147,6 +152,10 @@ final class SittingController {
                 self.tasks[i] = nil
                 if i + 1 < self.trials.count { self.go(to: i + 1) } else { self.finish() }
             } catch is CancellationError {
+                // A cancelled run that is still the current one would otherwise sit on "Preparing" forever.
+                if self.tasks[i] == task, self.index == i, self.phase == .preparing {
+                    self.abort("Song \(i + 1) (\(self.tracks[i].name)): preparation was interrupted. Try again.")
+                }
             } catch {
                 self.abort("Song \(i + 1) (\(self.tracks[i].name)): \(error.localizedDescription)")
             }
@@ -159,7 +168,8 @@ final class SittingController {
         showDetails = false
         if showNerd { trials[index].nerdInfoViewed = true }
         trials[index].measuredKbps = trial.mapping.map { Int((song.kbps[$0] ?? 0).rounded()) }
-        trials[index].gainDB = trial.mapping.map { 20 * log10(Double(song.gains[$0] ?? 1)) }
+        let played = PlaybackEngine.playbackGains(trial.mapping.map { song.gains[$0] ?? 1 })
+        trials[index].gainDB = played.map { 20 * log10(Double($0)) }
         let slotTiers = trial.mapping            // slots 0...3 = versions A...D
         let start = 0                           // focus lands on A; A/B/C/D are already shuffled per song
         let mine = index

@@ -2,6 +2,14 @@ import Foundation
 import AVFoundation
 import Observation
 
+/// The audio output could not be started, even after a retry.
+struct AudioStartError: LocalizedError {
+    let underlying: Error
+    var errorDescription: String? {
+        "The audio output could not be started (\((underlying as NSError).code)). Check the audio output and try again. In the simulator, check the Mac's sound output device."
+    }
+}
+
 /// Four players (A, B, C, D) always run in step; only one is audible.
 @MainActor @Observable
 final class PlaybackEngine {
@@ -22,10 +30,15 @@ final class PlaybackEngine {
     private(set) var atEnd = false
     private(set) var selectedSlot = 0
     private(set) var duration: Double = 0
-    var onEnd: (() -> Void)?
 
     var outputSampleRate: Double { engine.outputNode.outputFormat(forBus: 0).sampleRate }
     var sourceSampleRate: Double { rate }
+
+    /// Gains actually applied: level-matching gains scaled so none boosts above unity.
+    static func playbackGains(_ raw: [Float]) -> [Float] {
+        let scale = 1 / max(raw.max() ?? 1, 1)
+        return raw.map { $0 * scale }
+    }
 
     /// slotTiers: tier played by each of the 4 slots.
     func load(_ song: PreparedSong, slotTiers: [Tier], initialSlot: Int) async throws {
@@ -36,9 +49,7 @@ final class PlaybackEngine {
 
         files = try slotTiers.map { try AVAudioFile(forReading: song.files[$0]!) }
         offsets = slotTiers.map { song.offsets[$0] ?? 0 }
-        let raw = slotTiers.map { song.gains[$0] ?? 1 }   // level matching is always on
-        let scale = 1 / max(raw.max() ?? 1, 1)       // never boost above unity
-        gains = raw.map { $0 * scale }
+        gains = Self.playbackGains(slotTiers.map { song.gains[$0] ?? 1 })   // level matching is always on
         rate = song.sampleRate
         length = song.frames
         duration = Double(length) / rate
@@ -57,7 +68,12 @@ final class PlaybackEngine {
         try? engine.mainMixerNode.__installTap(onBus: 0, bufferSize: 2048, format: nil, error: ()) { buf, _ in a.process(buf) }
         tapInstalled = true
         engine.prepare()
-        try engine.start()
+        do { try engine.start() } catch {
+            // The audio device sometimes refuses the first start (route change, device still waking up).
+            engine.stop(); engine.reset()
+            try? await Task.sleep(for: .milliseconds(500))
+            do { engine.prepare(); try engine.start() } catch { throw AudioStartError(underlying: error) }
+        }
         seek(to: 0, play: false)
     }
 
@@ -146,7 +162,6 @@ final class PlaybackEngine {
         players.forEach { $0.pause() }
         startFrame = length; frozen = duration
         isPlaying = false; atEnd = true
-        onEnd?()
     }
 
     // MARK: version switching (5 ms equal-power crossfade, timing untouched)
