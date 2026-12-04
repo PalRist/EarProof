@@ -40,6 +40,8 @@ final class SittingController {
 
     init() {
         phase = settings.effectiveClientID == nil ? .setup : .pick
+        let info = Bundle.main.infoDictionary
+        Diag.log("EarProof \(info?["CFBundleShortVersionString"] ?? "?") (\(info?["CFBundleVersion"] ?? "?")), \(ProcessInfo.processInfo.operatingSystemVersionString)")
     }
 
     var client: JamendoClient? { settings.effectiveClientID.map(JamendoClient.init) }
@@ -85,6 +87,7 @@ final class SittingController {
         tasks.values.forEach { $0.cancel() }      // a restart must not leave the old run writing into the cache
         tasks = [:]; progressByIndex = [:]; ready = []
         outputNote = "Output: " + routeDescription()
+        Diag.log("sitting start: \(chosen.count) songs, \(outputNote)")
         errorMessage = nil
         go(to: 0)
     }
@@ -144,7 +147,16 @@ final class SittingController {
             do {
                 let song = try await task.value
                 guard self.index == i else { return }
-                try await self.begin(song)
+                do {
+                    try await self.begin(song)
+                } catch is CancellationError {
+                    return
+                } catch {
+                    // Not about this song (audio output, files): stop and say so.
+                    Diag.error("song \(i + 1): playback could not start: \(error.localizedDescription)")
+                    self.abort("Song \(i + 1) (\(self.tracks[i].name)): \(error.localizedDescription)")
+                    return
+                }
                 _ = self.prepareTask(i + 1)     // background-prepare the next one
             } catch PrepError.lossySource {
                 self.trials[i].skipped = true
@@ -154,11 +166,30 @@ final class SittingController {
             } catch is CancellationError {
                 // A cancelled run that is still the current one would otherwise sit on "Preparing" forever.
                 if self.tasks[i] == task, self.index == i, self.phase == .preparing {
+                    Diag.error("song \(i + 1): preparation was cancelled unexpectedly")
                     self.abort("Song \(i + 1) (\(self.tracks[i].name)): preparation was interrupted. Try again.")
                 }
             } catch {
-                self.abort("Song \(i + 1) (\(self.tracks[i].name)): \(error.localizedDescription)")
+                self.skipAfterFailure(i, error)
             }
+        }
+    }
+
+    /// A song that cannot be prepared (download, decode, alignment...) is skipped and flagged so the
+    /// rest of the sitting carries on. If nothing at all can be shown, say why instead.
+    private func skipAfterFailure(_ i: Int, _ error: Error) {
+        guard index == i else { return }
+        let why = error.localizedDescription
+        Diag.error("song \(i + 1) (\(tracks[i].name)) skipped: \(why)")
+        trials[i].skipped = true
+        trials[i].note = "Skipped: \(why)"
+        tasks[i] = nil
+        if i + 1 < trials.count {
+            go(to: i + 1)
+        } else if trials.contains(where: { !$0.skipped }) {
+            finish()
+        } else {
+            abort("Song \(i + 1) (\(tracks[i].name)): \(why)")
         }
     }
 
@@ -207,6 +238,7 @@ final class SittingController {
     func abort(_ message: String) {
         tick?.cancel(); engine.teardown()
         tasks.values.forEach { $0.cancel() }; tasks = [:]
+        Diag.error("session aborted: \(message)")
         errorMessage = message
         phase = .pick
     }

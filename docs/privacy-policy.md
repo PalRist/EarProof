@@ -16,6 +16,7 @@ EarProof is a listening-test app for Apple TV. It is built to collect nothing ab
 
 - **Your test results** (scores, which songs you ranked, how you labelled each version) are saved on your Apple TV. If iCloud is on, Apple keeps a copy in your own iCloud key-value storage so the history survives a reinstall. The developer cannot see it.
 - **Songs and temporary audio files** are cached on the device while you test and are deleted automatically or when the system clears the cache.
+- **A short diagnostics log** (app version, processing steps with timings, error messages and Jamendo track IDs) is kept in the app's cache so you can read it under Settings > Diagnostics. It is never sent anywhere and is removed when the system clears the cache or you tap Clear.
 - **A Jamendo client ID** you may enter in Settings is stored in the Apple TV Keychain.
 
 ## Network connections

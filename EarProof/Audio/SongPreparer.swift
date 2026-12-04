@@ -73,21 +73,37 @@ enum SongPreparer {
         let work = Task.detached(priority: .userInitiated) { () throws -> PreparedSong in
             let fm = FileManager.default
             let dir = dir(for: track.id)
+            let started = Date()
+            func took() -> String { String(format: "%.1fs", Date().timeIntervalSince(started)) }
+            Diag.log("prepare \(track.id): start")
             try Task.checkCancellation()
             try? fm.removeItem(at: dir)
             try fm.createDirectory(at: dir, withIntermediateDirectories: true)
 
-            // 1. download
+            // 1. download (Jamendo's storage sometimes times out: retry before giving up)
             let source = dir.appendingPathComponent("source.flac")
             if track.flacURL.isFileURL {
                 try fm.copyItem(at: track.flacURL, to: source)      // local file: no download
             } else {
-                let (tmp, resp) = try await URLSession.shared.download(from: track.flacURL)
-                if let h = resp as? HTTPURLResponse, !(200..<300).contains(h.statusCode) { throw PrepError.download }
-                try fm.moveItem(at: tmp, to: source)
+                let attempts = 3
+                for attempt in 1...attempts {
+                    do {
+                        let (tmp, resp) = try await URLSession.shared.download(from: track.flacURL)
+                        if let h = resp as? HTTPURLResponse, !(200..<300).contains(h.statusCode) { throw PrepError.download }
+                        try fm.moveItem(at: tmp, to: source)
+                        break
+                    } catch {
+                        try Task.checkCancellation()
+                        Diag.error("prepare \(track.id): download attempt \(attempt)/\(attempts) failed: \(error.localizedDescription)")
+                        if attempt == attempts { throw error }
+                        try await Task.sleep(for: .seconds(Double(attempt) * 2))
+                    }
+                }
             }
             progress(0.25)
             try Task.checkCancellation()
+            let bytes = (try? fm.attributesOfItem(atPath: source.path)[.size] as? NSNumber)?.int64Value ?? 0
+            Diag.log("prepare \(track.id): source ready, \(bytes / 1_000_000) MB, \(took())")
             let sha = try sha256(of: source)
 
             let src: AVAudioFile
@@ -96,7 +112,8 @@ enum SongPreparer {
             let srcChannels = src.processingFormat.channelCount
 
             // Check 4: spectrum
-            if srcRate >= 44_100, looksLossy(src) { throw PrepError.lossySource }
+            if srcRate >= 44_100, looksLossy(src) { Diag.log("prepare \(track.id): flagged as lossy source"); throw PrepError.lossySource }
+            Diag.log("prepare \(track.id): source \(Int(srcRate)) Hz, \(srcChannels) ch")
 
             // 2. one resample to <= 48 kHz; mono/multichannel -> stereo
             // MP3 supports 32, 44.1 and 48 kHz: anything else is resampled once, for every version alike.
@@ -125,6 +142,7 @@ enum SongPreparer {
             }
             progress(0.7)
             try Task.checkCancellation()
+            Diag.log("prepare \(track.id): encoded 3 MP3 versions, \(took())")
 
             // 6. bitrate check
             var kbps: [Tier: Double] = [:]
@@ -144,10 +162,11 @@ enum SongPreparer {
             let window = try alignmentWindow(ref)
             for tier in Tier.lossy {
                 do { offsets[tier] = try align(reference: ref, candidate: files[tier]!, window: window) }
-                catch let why as AlignFailure { throw PrepError.alignment(tier, why) }
+                catch let why as AlignFailure { Diag.error("prepare \(track.id): align \(tier.title) refused: \(why)"); throw PrepError.alignment(tier, why) }
             }
             progress(0.85)
             try Task.checkCancellation()
+            Diag.log("prepare \(track.id): aligned, offsets \(Tier.lossy.map { offsets[$0] ?? 0 }), \(took())")
 
             // 5. level-match to lossless
             var gains: [Tier: Float] = [.lossless: 1]
@@ -159,7 +178,7 @@ enum SongPreparer {
             }
             try Task.checkCancellation()
 
-            defer { progress(1) }
+            defer { progress(1); Diag.log("prepare \(track.id): done in \(took()), kbps \(Tier.lossy.map { Int(kbps[$0] ?? 0) }), gains \(Tier.lossy.map { String(format: "%.3f", gains[$0] ?? 1) })") }
             return PreparedSong(trackID: track.id, dir: dir, files: files, offsets: offsets, gains: gains,
                                 sampleRate: ref.processingFormat.sampleRate, frames: ref.length, sha256: sha, kbps: kbps,
                                 info: Dictionary(uniqueKeysWithValues: try files.map { ($0.key, try trackInfo($0.value)) }),

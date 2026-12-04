@@ -70,10 +70,15 @@ final class PlaybackEngine {
         engine.prepare()
         do { try engine.start() } catch {
             // The audio device sometimes refuses the first start (route change, device still waking up).
+            Diag.error("audio engine start failed (\((error as NSError).code)), retrying")
             engine.stop(); engine.reset()
             try? await Task.sleep(for: .milliseconds(500))
-            do { engine.prepare(); try engine.start() } catch { throw AudioStartError(underlying: error) }
+            do { engine.prepare(); try engine.start() } catch {
+                Diag.error("audio engine start failed again (\((error as NSError).code))")
+                throw AudioStartError(underlying: error)
+            }
         }
+        Diag.log("audio engine running at \(Int(engine.outputNode.outputFormat(forBus: 0).sampleRate)) Hz")
         seek(to: 0, play: false)
     }
 

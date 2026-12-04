@@ -28,6 +28,11 @@ struct SettingsView: View {
                          ? "Using the built-in client ID. Enter your own to use your own request quota."
                          : "Using your own client ID.")
                 }
+                Section {
+                    NavigationLink("Diagnostics log") { DiagnosticsView() }
+                } footer: {
+                    Text("Recent events (stages, timings, errors) to help find problems. Stays on this Apple TV.")
+                }
                 Section("About") {
                     LabeledContent("Version", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")
                     Text("Music comes from Jamendo and is licensed under Creative Commons. The artist and licence of each song are shown when you pick it and in your results.")
