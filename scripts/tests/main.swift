@@ -187,6 +187,16 @@ for path in CommandLine.arguments.dropFirst() {
             try SongPreparer.encodeMP3(from: lossless, to: out, rate: r, kbps: tier.bitrate! / 1000)
             _ = try timed("rms \(tier.title)") { try SongPreparer.rms(of: out) }
             _ = try timed("trackInfo \(tier.title)") { try SongPreparer.trackInfo(out) }
+            // Null test: how far is each MP3 from the lossless original (after alignment)? Informational.
+            if let o = try? SongPreparer.align(reference: lf, candidate: out, window: window) {
+                let n = Int(r * 60)
+                let a = try SongPreparer.readMono(lf, start: 0, count: n)
+                let b = try SongPreparer.readMono(try AVAudioFile(forReading: out), start: AVAudioFramePosition(o), count: n)
+                let m = min(a.count, b.count)
+                var sig = 0.0, err = 0.0
+                for i in 0..<m { sig += Double(a[i] * a[i]); err += Double((a[i] - b[i]) * (a[i] - b[i])) }
+                print(String(format: "  null test %@: signal-to-difference %.1f dB over %d s", tier.title, 10 * log10(sig / max(err, 1e-20)), m / Int(r)))
+            }
             do { let o = try timed("align \(tier.title)") { try SongPreparer.align(reference: lf, candidate: out, window: window) }; check(o == 576, "real \((path as NSString).lastPathComponent) \(tier.title): offset \(o)") }
             catch { check(false, "real \((path as NSString).lastPathComponent) \(tier.title): \(error)") }
         }
