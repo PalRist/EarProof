@@ -1,6 +1,9 @@
 import Foundation
 
 enum Scoring {
+    /// Below this many ranked songs the statistics say too little for a verdict.
+    static let minSongsForVerdict = 3
+
     /// D = sum |your rank - true rank| over the four tiles. nil if labels incomplete.
     static func distance(labels: [Tier?], mapping: [Tier]) -> Int? {
         guard labels.count == 4, mapping.count == 4 else { return nil }
@@ -34,16 +37,24 @@ enum Scoring {
 
     /// Exact distribution of the sum of D over n songs.
     static func sumDistribution(songs n: Int) -> [Int: Double] {
+        cacheLock.lock(); defer { cacheLock.unlock() }
+        if let hit = cache, hit.n == n { return hit.dist }
         var dist: [Int: Double] = [0: 1]
         for _ in 0..<max(n, 0) {
             var next: [Int: Double] = [:]
             for (s, p) in dist { for (d, q) in perSong { next[s + d, default: 0] += p * q } }
             dist = next
         }
+        cache = (n, dist)
         return dist
     }
 
-    /// P(guessing gives a total distance <= sumD).
+    /// The results screen asks for the same n many times; keep the last distribution.
+    private static let cacheLock = NSLock()
+    nonisolated(unsafe) private static var cache: (n: Int, dist: [Int: Double])?
+
+    /// P(guessing gives a total distance <= sumD). This is a p-value: the chance that a
+    /// random ranking does at least this well, not the chance that the listener guessed.
     static func chanceByGuessing(sumD: Int, songs n: Int) -> Double {
         sumDistribution(songs: n).filter { $0.key <= sumD }.values.reduce(0, +)
     }
@@ -55,7 +66,11 @@ enum Scoring {
         guard n > 0 else { return 100 }
         let dist = sumDistribution(songs: n)
         var best = 0
-        for s in dist.keys.sorted() where chanceByGuessing(sumD: s, songs: n) < 0.05 { best = s }
+        var cumulative = 0.0
+        for s in dist.keys.sorted() {
+            cumulative += dist[s] ?? 0
+            if cumulative < 0.05 { best = s } else { break }
+        }
         let avg = Double(best) / Double(n)
         return score(averageD: avg)
     }
@@ -67,9 +82,18 @@ struct SittingStats {
     var sumD: Int { ranked.compactMap(\.distance).reduce(0, +) }
     var averageD: Double { n == 0 ? Scoring.expectedD : Double(sumD) / Double(n) }
     var score: Double { Scoring.score(averageD: averageD) }
-    var chance: Double { Scoring.chanceByGuessing(sumD: sumD, songs: n) }
-    var threshold: Double { Scoring.thresholdScore(songs: n) }
+    let chance: Double
+    let threshold: Double
+    var hasVerdict: Bool { n >= Scoring.minSongsForVerdict }
     var beatsGuessing: Bool { n > 0 && chance < 0.05 }
+
+    init(ranked: [SongTrial]) {
+        self.ranked = ranked
+        let n = ranked.count
+        let sumD = ranked.compactMap(\.distance).reduce(0, +)
+        chance = Scoring.chanceByGuessing(sumD: sumD, songs: n)
+        threshold = Scoring.thresholdScore(songs: n)
+    }
 
     /// For neighbouring pairs (better, worse): share of songs where the better was put higher.
     var pairs: [(better: Tier, worse: Tier, share: Double)] {

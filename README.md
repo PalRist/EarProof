@@ -2,7 +2,7 @@
 
 **A blind listening test for Apple TV. Can you really hear the difference between lossless and compressed audio?**
 
-EarProof is a small, single-purpose tvOS app written in SwiftUI. Its only third-party code is the [LAME](https://lame.sourceforge.io) MP3 encoder (LGPL), built as a separate framework. You pick songs, then listen to each one in four hidden versions: the lossless original and three MP3 encodes at 320, 256 and 128 kbps. You switch between versions A, B, C and D while the song keeps playing, and rank them. Your answers stay hidden until the end, where a gauge shows your score, the exact chance of getting it by guessing, and where your hearing stops.
+EarProof is a small, single-purpose tvOS app written in SwiftUI. Its only third-party code is the [LAME](https://lame.sourceforge.io) MP3 encoder (LGPL), built as a separate framework. You pick songs, then listen to each one in four hidden versions: the lossless original and three MP3 encodes at 320, 256 and 128 kbps. You switch between versions A, B, C and D while the song keeps playing, and rank them. Your answers stay hidden until the end, where a gauge shows your score, the exact chance that guessing would do at least as well, and where your hearing stops.
 
 > Status: pre-release. Built for tvOS 27. Not yet tested on every Apple TV model.
 
@@ -54,7 +54,7 @@ No accounts, no analytics, no tracking, no backend. See [docs/privacy-policy.md]
 ## Build and run
 
 ```sh
-git clone <this repo> && cd EarProof
+git clone https://github.com/PalRist/EarProof.git && cd EarProof
 
 # 1. Secrets (git-ignored)
 cp Secrets.example.xcconfig Secrets.xcconfig
@@ -63,7 +63,7 @@ cp Secrets.example.xcconfig Secrets.xcconfig
 # 2. Check that the Jamendo ID works
 scripts/check-jamendo.sh
 
-# 3. Generate the Xcode project and open it
+# 3. Generate the Xcode project and open it (`scripts/run-tests.sh` runs the scoring/encode/align checks on a Mac)
 xcodegen generate
 open EarProof.xcodeproj
 ```

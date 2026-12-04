@@ -12,8 +12,10 @@ struct RevealView: View {
                     HStack(alignment: .top, spacing: 70) {
                         // Left: verdict
                         VStack(spacing: 28) {
-                            Gauge(score: stats.score, threshold: stats.threshold, n: stats.n).frame(height: 280)
-                            Text(String(format: "White mark: score needed to beat guessing (%.0f)", stats.threshold))
+                            Gauge(score: stats.score, threshold: stats.hasVerdict ? stats.threshold : nil, n: stats.n).frame(height: 280)
+                            Text(stats.hasVerdict
+                                 ? String(format: "White mark: score needed to beat guessing (%.0f)", stats.threshold)
+                                 : "Rank at least \(Scoring.minSongsForVerdict) songs for a verdict and a mark to beat.")
                                 .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
                             Text(verdict(stats)).font(.title3.bold()).multilineTextAlignment(.center).focusable()
                             VStack(spacing: 20) { actions }
@@ -55,6 +57,7 @@ struct RevealView: View {
     private func verdict(_ s: SittingStats) -> String {
         guard s.n > 0 else { return "No songs were ranked" }
         let pct = String(format: "%.1f%%", s.chance * 100)
+        guard s.hasVerdict else { return "Too few songs for a verdict (\(s.n) ranked). Chance by guessing: \(pct)" }
         return s.beatsGuessing ? "You can hear the difference (chance by guessing: \(pct))" : "No better than guessing (chance by guessing: \(pct))"
     }
 
@@ -158,26 +161,33 @@ struct SongDetail: View {
 
 struct Gauge: View {
     let score: Double       // 0...100
-    let threshold: Double
+    let threshold: Double?   // nil: too few songs for a mark
     let n: Int
+
+    private var barColor: Color {
+        guard let threshold else { return .gray }
+        return score >= threshold ? .green : .orange
+    }
 
     private func angle(_ v: Double) -> Angle { .degrees(180 + 180 * v / 100) }
 
     var body: some View {
         ZStack {
             Arc(from: 0, to: 100).stroke(.quaternary, style: StrokeStyle(lineWidth: 36, lineCap: .butt))
-            Arc(from: 0, to: score).stroke(score >= threshold ? Color.green : Color.orange, style: StrokeStyle(lineWidth: 36, lineCap: .butt))
+            Arc(from: 0, to: score).stroke(barColor, style: StrokeStyle(lineWidth: 36, lineCap: .butt))
             GeometryReader { geo in
                 let r = min(geo.size.width / 2, geo.size.height) - 18
                 let c = CGPoint(x: geo.size.width / 2, y: geo.size.height)
-                let a = angle(threshold).radians
-                Path { p in
-                    p.move(to: CGPoint(x: c.x + (r - 30) * cos(a), y: c.y + (r - 30) * sin(a)))
-                    p.addLine(to: CGPoint(x: c.x + (r + 30) * cos(a), y: c.y + (r + 30) * sin(a)))
-                }.stroke(.white, lineWidth: 6)
+                if let threshold {
+                    let a = angle(threshold).radians
+                    Path { p in
+                        p.move(to: CGPoint(x: c.x + (r - 30) * cos(a), y: c.y + (r - 30) * sin(a)))
+                        p.addLine(to: CGPoint(x: c.x + (r + 30) * cos(a), y: c.y + (r + 30) * sin(a)))
+                    }.stroke(.white, lineWidth: 6)
+                }
                 VStack {
                     Text(String(format: "%.0f", score)).font(.system(size: 96, weight: .bold))
-                    Text("of 100 · \(n) songs ranked").foregroundStyle(.secondary)
+                    Text("of 100 · \(n) song\(n == 1 ? "" : "s") ranked").foregroundStyle(.secondary)
                 }.position(x: c.x, y: c.y - 70)
             }
         }

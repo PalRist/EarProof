@@ -4,7 +4,7 @@ import Observation
 @MainActor @Observable
 final class AppSettings {
     private(set) var clientID: String? = Keychain.get()
-    private(set) var clientSecret: String? = Keychain.get("clientSecret")
+    init() { Keychain.set(nil, account: "clientSecret") }   // drop the secret older versions stored
     /// The Jamendo ID in effect: a user-entered ID always wins over the built-in one.
     var effectiveClientID: String? {
         if let c = clientID, !c.isEmpty { return c }
@@ -17,14 +17,7 @@ final class AppSettings {
         return (v?.isEmpty == false) ? v : nil
     }
 
-    /// Stored in the Keychain. Jamendo's public tracks API only needs the client ID;
-    /// the secret is kept for features that need authenticated requests.
-    func setClientSecret(_ secret: String?) {
-        let t = secret?.trimmingCharacters(in: .whitespacesAndNewlines)
-        Keychain.set(t, account: "clientSecret")
-        clientSecret = (t?.isEmpty == false) ? t : nil
-    }
-
+    /// Stored in the Keychain. Jamendo's public tracks API only needs the client ID.
     func setClientID(_ id: String?) {
         let t = id?.trimmingCharacters(in: .whitespacesAndNewlines)
         Keychain.set(t)

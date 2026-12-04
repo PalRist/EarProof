@@ -90,11 +90,18 @@ enum HistoryStore {
     private static let key = "history.v1"
     private static let limit = 20
 
+    /// Merges iCloud and local copies by `id`, so a dropped iCloud write
+    /// (offline, quota, signed out) can't hide newer local sittings.
     static func load() -> [Sitting] {
-        let data = NSUbiquitousKeyValueStore.default.data(forKey: key)
-            ?? UserDefaults.standard.data(forKey: key)
-        guard let data, let s = try? JSONDecoder().decode([Sitting].self, from: data) else { return [] }
-        return s
+        func decode(_ d: Data?) -> [Sitting] {
+            guard let d, let s = try? JSONDecoder().decode([Sitting].self, from: d) else { return [] }
+            return s
+        }
+        let cloud = decode(NSUbiquitousKeyValueStore.default.data(forKey: key))
+        let local = decode(UserDefaults.standard.data(forKey: key))
+        var byID: [UUID: Sitting] = [:]
+        for s in cloud + local { byID[s.id] = s }
+        return Array(byID.values.sorted { $0.date < $1.date }.suffix(limit))
     }
 
     static func append(_ sitting: Sitting) {

@@ -4,7 +4,6 @@ struct SettingsView: View {
     @Environment(SittingController.self) private var c
     let onDone: () -> Void
     @State private var id = ""
-    @State private var secret = ""
     @State private var status: String?
     @State private var testing = false
 
@@ -14,14 +13,13 @@ struct SettingsView: View {
                 Section {
                     TextField("Client ID", text: $id)
                         .autocorrectionDisabled().textInputAutocapitalization(.never)
-                    SecureField("Client secret", text: $secret)
                     Button(testing ? "Testing…" : "Test and save") { Task { await save() } }
-                        .disabled(testing || (id.trimmingCharacters(in: .whitespaces).isEmpty && secret.isEmpty))
+                        .disabled(testing || id.trimmingCharacters(in: .whitespaces).isEmpty)
                     Button("Use built-in ID", role: .destructive) {
-                        c.settings.setClientID(nil); c.settings.setClientSecret(nil)
-                        id = ""; secret = ""; status = "Using the built-in client ID."
+                        c.settings.setClientID(nil)
+                        id = ""; status = "Using the built-in client ID."
                     }
-                    .disabled(c.settings.clientID == nil && c.settings.clientSecret == nil)
+                    .disabled(c.settings.clientID == nil)
                     if let status { Text(status).foregroundStyle(.secondary) }
                 } header: {
                     Text("Jamendo")
@@ -43,10 +41,7 @@ struct SettingsView: View {
             .navigationTitle("Settings")
             .onExitCommand { onDone() }
             .background { PopupBackground() }
-            .onAppear {
-                id = c.settings.clientID ?? ""
-                secret = c.settings.clientSecret ?? ""
-            }
+            .onAppear { id = c.settings.clientID ?? "" }
         }
     }
 
@@ -55,7 +50,6 @@ struct SettingsView: View {
         let cand = id.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
             if !cand.isEmpty { try await JamendoClient(clientID: cand).test(); c.settings.setClientID(cand) }
-            c.settings.setClientSecret(secret)
             status = "Saved."
         } catch { status = error.localizedDescription }
     }
