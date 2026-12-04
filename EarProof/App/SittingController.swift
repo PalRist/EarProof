@@ -87,7 +87,7 @@ final class SittingController {
         tasks.values.forEach { $0.cancel() }      // a restart must not leave the old run writing into the cache
         tasks = [:]; progressByIndex = [:]; ready = []
         outputNote = "Output: " + routeDescription()
-        Diag.log("sitting start: \(chosen.count) songs, \(outputNote)")
+        Diag.log("sitting start: \(chosen.count) songs, \(outputNote ?? "output unknown")")
         errorMessage = nil
         go(to: 0)
     }
