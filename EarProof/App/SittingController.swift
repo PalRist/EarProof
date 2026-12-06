@@ -108,12 +108,14 @@ final class SittingController {
         return a
     }
 
-    private func prepareTask(_ i: Int) -> Task<PreparedSong, Error>? {
+    /// `background`: prepared ahead while another song plays, at low priority.
+    private func prepareTask(_ i: Int, background: Bool = false) -> Task<PreparedSong, Error>? {
         guard tracks.indices.contains(i) else { return nil }
         if let t = tasks[i] { return t }
         let track = tracks[i]
-        let t = Task { [weak self] in
-            let song = try await SongPreparer.prepare(track) { p in
+        let priority: TaskPriority = background ? .utility : .userInitiated
+        let t = Task(priority: priority) { [weak self] in
+            let song = try await SongPreparer.prepare(track, priority: priority) { p in
                 Task { @MainActor in
                     guard let self else { return }
                     let p = max(p, self.progressByIndex[i] ?? 0)      // updates can arrive out of order
@@ -157,7 +159,7 @@ final class SittingController {
                     self.abort("Song \(i + 1) (\(self.tracks[i].name)): \(error.localizedDescription)")
                     return
                 }
-                _ = self.prepareTask(i + 1)     // background-prepare the next one
+                _ = self.prepareTask(i + 1, background: true)     // prepare the next one at low priority
             } catch PrepError.lossySource {
                 self.trials[i].skipped = true
                 self.trials[i].note = "Flagged: source looks lossy, skipped"

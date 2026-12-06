@@ -69,8 +69,11 @@ enum SongPreparer {
 
     /// Whole pipeline for one song. `progress` is 0...1.
     /// Cancelling the caller cancels the work (detached tasks don't inherit cancellation).
-    static func prepare(_ track: Track, progress: @escaping @Sendable (Double) -> Void) async throws -> PreparedSong {
-        let work = Task.detached(priority: .userInitiated) { () throws -> PreparedSong in
+    /// `priority`: `.utility` for the song prepared ahead in the background, so encoding never competes
+    /// with playback and focus animations; awaiting it from a higher priority raises it again.
+    static func prepare(_ track: Track, priority: TaskPriority = .userInitiated,
+                        progress: @escaping @Sendable (Double) -> Void) async throws -> PreparedSong {
+        let work = Task.detached(priority: priority) { () throws -> PreparedSong in
             let fm = FileManager.default
             let dir = dir(for: track.id)
             let started = Date()

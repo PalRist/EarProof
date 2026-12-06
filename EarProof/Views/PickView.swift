@@ -111,10 +111,10 @@ struct PickView: View {
 
             Menu {
                 ForEach([5, 10, 15, 20, 30, 50, 75, 100, 150, 200], id: \.self) { n in
-                    Button("\(n) songs") { quickN = n; Task { await quickPick() } }
+                    Button("\(n) songs") { guard !busy else { return }; quickN = n; Task { await quickPick() } }
                 }
             } label: { wide("Quick pick", "wand.and.stars") }
-            .disabled(busy)
+            // Not .disabled(busy): flipping a Menu's state while it closes makes UIKit log a warning.
 
             Button { active = .local } label: { wide("Add my files", "plus.circle") }
             Button { c.selected = [] } label: { wide("Clear selection", "xmark.circle") }
@@ -141,11 +141,10 @@ struct PickView: View {
                 .onChange(of: query) { _, _ in runSearch(immediately: false) }
                 .frame(minHeight: barHeight)
             Menu {
-                Menu("Genres") { ForEach(Browse.genres, id: \.self) { g in Button(g) { Task { await loadTag(g) } } } }
-                Menu("Moods") { ForEach(Browse.moods, id: \.self) { m in Button(m) { Task { await loadTag(m) } } } }
+                Menu("Genres") { ForEach(Browse.genres, id: \.self) { g in Button(g) { guard !busy else { return }; Task { await loadTag(g) } } } }
+                Menu("Moods") { ForEach(Browse.moods, id: \.self) { m in Button(m) { guard !busy else { return }; Task { await loadTag(m) } } } }
                 if tagTitle != nil { Button("Hide genre/mood shelf") { tagTitle = nil; tagTracks = [] } }
             } label: { Label("Genres & moods", systemImage: "square.grid.2x2").lineLimit(1).frame(minHeight: barHeight) }
-            .disabled(busy)
             if busy { ProgressView() }
             Button { active = .settings } label: { Label("Settings", systemImage: "gearshape").lineLimit(1).frame(minHeight: barHeight) }
         }
