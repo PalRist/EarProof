@@ -8,6 +8,8 @@ import Observation
 @MainActor @Observable
 final class LocalLibrary {
     private(set) var tracks: [Track] = []
+    /// Format details per track id (sample rate, bit depth, length, size).
+    private(set) var info: [String: TrackInfo] = [:]
 
     nonisolated static var dir: URL {
         let d = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("local-files")
@@ -20,27 +22,54 @@ final class LocalLibrary {
             .filter { $0.pathExtension.lowercased() == "flac" }
             .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
         var out: [Track] = []
-        for f in files { out.append(await Self.track(for: f)) }
-        tracks = out
+        var details: [String: TrackInfo] = [:]
+        for f in files {
+            let t = await Self.track(for: f)
+            out.append(t)
+            details[t.id] = try? SongPreparer.trackInfo(f)
+        }
+        tracks = out; info = details
     }
 
     func remove(_ t: Track) {
         try? FileManager.default.removeItem(at: t.flacURL)
+        if let art = t.imageURL { try? FileManager.default.removeItem(at: art) }
         tracks.removeAll { $0.id == t.id }
+        info[t.id] = nil
+    }
+
+    func removeAll() { for t in tracks { remove(t) } }
+
+    /// Cover art pulled out of the FLAC files, so tiles show it like Jamendo songs.
+    nonisolated static var artDir: URL {
+        let d = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("local-art")
+        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        return d
     }
 
     nonisolated static func track(for file: URL) async -> Track {
         var title = file.deletingPathExtension().lastPathComponent
         var artist = "Local file"
+        var artwork: Data?
         let asset = AVURLAsset(url: file)
         if let items = try? await asset.load(.commonMetadata) {
             for item in items {
-                guard let key = item.commonKey?.rawValue, let v = try? await item.load(.stringValue), !v.isEmpty else { continue }
+                guard let key = item.commonKey?.rawValue else { continue }
+                if key == "artwork" {
+                    if artwork == nil { artwork = try? await item.load(.dataValue) }
+                    continue
+                }
+                guard let v = try? await item.load(.stringValue), !v.isEmpty else { continue }
                 if key == "title" { title = v } else if key == "artist" { artist = v }
             }
         }
         let hash = SHA256.hash(data: Data(file.lastPathComponent.utf8)).prefix(5).map { String(format: "%02x", $0) }.joined()
-        return Track(id: "local-\(hash)", name: title, artist: artist, imageURL: nil, previewURL: file, flacURL: file, licence: "Your file")
+        var image: URL?
+        if let artwork, !artwork.isEmpty {
+            let u = artDir.appendingPathComponent("\(hash).img")
+            if FileManager.default.fileExists(atPath: u.path) || (try? artwork.write(to: u)) != nil { image = u }
+        }
+        return Track(id: "local-\(hash)", name: title, artist: artist, imageURL: image, previewURL: file, flacURL: file, licence: "Your file")
     }
 
     /// True if the file starts with `fLaC` and decodes.

@@ -9,6 +9,9 @@ final class UploadServer {
     private(set) var address: String?
     private(set) var pin = ""
     var received: [String] = []
+    /// Files arriving now (name -> 0...1), and what happened to recent ones, newest first.
+    private(set) var inProgress: [String: Double] = [:]
+    private(set) var recent: [UploadResult] = []
     private(set) var error: String?
     var onFile: (@MainActor () -> Void)?
 
@@ -19,13 +22,13 @@ final class UploadServer {
     func start() {
         stop()
         pin = String(format: "%04d", Int.random(in: 0...9999))
-        error = nil; received = []
+        error = nil; received = []; inProgress = [:]; recent = []
         do {
             let l = try NWListener(using: .tcp, on: NWEndpoint.Port(rawValue: port)!)
             let pin = self.pin
             let sink = Sink(self)
             l.newConnectionHandler = { conn in
-                let handler = UploadConnection(conn, pin: pin) { name in sink.got(name) }
+                let handler = UploadConnection(conn, pin: pin, sink: sink)
                 handler.start()
             }
             l.stateUpdateHandler = { st in
@@ -39,6 +42,14 @@ final class UploadServer {
     }
 
     func stop() { listener?.cancel(); listener = nil }
+
+    fileprivate func progress(_ name: String, _ f: Double) { inProgress[name] = f }
+    fileprivate func finished(_ name: String, saved: String?, reason: String?) {
+        inProgress[name] = nil
+        recent.insert(UploadResult(name: name, error: reason), at: 0)
+        recent = Array(recent.prefix(6))
+        if let saved { received.append(saved); onFile?() }
+    }
 
     nonisolated static func localIPv4() -> String? {
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
@@ -59,27 +70,38 @@ final class UploadServer {
     }
 }
 
+struct UploadResult: Identifiable, Hashable {
+    let id = UUID()
+    let name: String
+    let error: String?     // nil: received
+}
+
 /// Hands results from background queues back to the main-actor server.
 final class Sink: @unchecked Sendable {
     weak var server: UploadServer?
     init(_ s: UploadServer) { server = s }
-    func got(_ name: String) { Task { @MainActor in server?.received.append(name); server?.onFile?() } }
+    func progress(_ name: String, _ f: Double) { Task { @MainActor in server?.progress(name, f) } }
+    func got(_ name: String, saved: String) { Task { @MainActor in server?.finished(name, saved: saved, reason: nil) } }
+    func rejected(_ name: String, _ reason: String) { Task { @MainActor in server?.finished(name, saved: nil, reason: reason) } }
 }
 
 /// One HTTP connection: parses the request head, then streams an upload body to disk.
 final class UploadConnection: @unchecked Sendable {
     private let conn: NWConnection
     private let pin: String
-    private let done: @Sendable (String) -> Void
+    private let sink: Sink
     private var buffer = Data()
     private var file: FileHandle?
     private var tmp: URL?
     private var remaining = 0
+    private var total = 0
+    private var reported = -1          // last progress step sent (percent)
     private var name = ""
+    private var display = ""           // file name as sent, for the TV's status list
     private let q = DispatchQueue(label: "earproof.upload")
 
-    init(_ conn: NWConnection, pin: String, done: @escaping @Sendable (String) -> Void) {
-        self.conn = conn; self.pin = pin; self.done = done
+    init(_ conn: NWConnection, pin: String, sink: Sink) {
+        self.conn = conn; self.pin = pin; self.sink = sink
     }
 
     func start() {
@@ -90,7 +112,10 @@ final class UploadConnection: @unchecked Sendable {
     private func receive() {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 256 * 1024) { [self] data, _, isDone, err in
             if let data, !data.isEmpty { handle(data) }
-            if err != nil || (isDone && file == nil && remaining == 0) { cleanup(); return }
+            if err != nil || (isDone && file == nil && remaining == 0) {
+                if file != nil { sink.rejected(display, "Connection lost") }
+                cleanup(); return
+            }
             if conn.state != .cancelled { receive() }
         }
     }
@@ -124,12 +149,21 @@ final class UploadConnection: @unchecked Sendable {
         }
         if method == "GET", seg.count == 1 { return respond(200, UploadPage.html, type: "text/html; charset=utf-8") }
         if method == "POST", seg.count == 2, seg[1] == "upload" {
-            guard length > 0, length <= UploadServer.maxBytes else { return respond(413, "File too large") }
-            name = LocalLibrary.safeName(comps?.queryItems?.first { $0.name == "name" }?.value ?? "track.flac")
+            let raw = comps?.queryItems?.first { $0.name == "name" }?.value ?? "track.flac"
+            display = (raw as NSString).lastPathComponent
+            guard length > 0, length <= UploadServer.maxBytes else {
+                sink.rejected(display, "Too large (limit 1.5 GB)")
+                return respond(413, "File too large")
+            }
+            name = LocalLibrary.safeName(raw)
             let t = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             FileManager.default.createFile(atPath: t.path, contents: nil)
-            guard let h = try? FileHandle(forWritingTo: t) else { return respond(500, "Cannot write") }
-            tmp = t; file = h; remaining = length
+            guard let h = try? FileHandle(forWritingTo: t) else {
+                sink.rejected(display, "Could not save on the Apple TV")
+                return respond(500, "Cannot write")
+            }
+            tmp = t; file = h; remaining = length; total = length
+            sink.progress(display, 0)
             write(body)
             return
         }
@@ -140,6 +174,8 @@ final class UploadConnection: @unchecked Sendable {
         let chunk = data.prefix(remaining)
         try? file?.write(contentsOf: chunk)
         remaining -= chunk.count
+        let pct = total > 0 ? (total - remaining) * 100 / total : 100
+        if pct >= reported + 2 { reported = pct; sink.progress(display, Double(pct) / 100) }   // a few dozen updates per file
         if remaining <= 0 { finish() }
     }
 
@@ -149,11 +185,15 @@ final class UploadConnection: @unchecked Sendable {
         defer { tmp = nil }
         guard LocalLibrary.isValidFLAC(t) else {
             try? FileManager.default.removeItem(at: t)
+            sink.rejected(display, "Not a FLAC file")
             return respond(400, "Not a readable FLAC file")
         }
         let dest = LocalLibrary.uniqueURL(name)
-        do { try FileManager.default.moveItem(at: t, to: dest) } catch { return respond(500, "Cannot save") }
-        done(dest.lastPathComponent)
+        do { try FileManager.default.moveItem(at: t, to: dest) } catch {
+            sink.rejected(display, "Could not save on the Apple TV")
+            return respond(500, "Cannot save")
+        }
+        sink.got(display, saved: dest.lastPathComponent)
         respond(200, "ok")
     }
 
@@ -185,11 +225,15 @@ enum UploadPage {
     <button onclick="document.getElementById('f').click()">Choose files</button></div><ul id="list"></ul>
     <script>
     const list=document.getElementById('list');
-    function send(file){const li=document.createElement('li');li.textContent=file.name+' ';const p=document.createElement('progress');p.max=1;p.value=0;li.appendChild(p);list.appendChild(li);
+    // One file at a time: each gets the full connection and the TV shows them in order.
+    let queue=Promise.resolve();
+    function send(file){const li=document.createElement('li');li.textContent=file.name+' ';const p=document.createElement('progress');p.max=1;p.value=0;li.appendChild(p);
+      const w=document.createElement('span');w.textContent=' waiting';li.appendChild(w);list.appendChild(li);
+      queue=queue.then(()=>new Promise(done=>{w.remove();
       const x=new XMLHttpRequest();x.open('POST','upload?name='+encodeURIComponent(file.name));
       x.upload.onprogress=e=>{if(e.lengthComputable)p.value=e.loaded/e.total};
-      x.onload=()=>{p.remove();const s=document.createElement('span');s.className=x.status==200?'ok':'err';s.textContent=x.status==200?'✓ received':'✗ '+x.responseText;li.appendChild(s)};
-      x.onerror=()=>{p.remove();li.append('✗ failed')};x.send(file)}
+      x.onload=()=>{p.remove();const s=document.createElement('span');s.className=x.status==200?'ok':'err';s.textContent=x.status==200?'✓ received':'✗ '+x.responseText;li.appendChild(s);done()};
+      x.onerror=()=>{p.remove();li.append('✗ failed');done()};x.send(file)}))}
     const go=fs=>[...fs].forEach(send);
     document.getElementById('f').onchange=e=>go(e.target.files);
     const d=document.getElementById('drop');d.ondragover=e=>{e.preventDefault()};d.ondrop=e=>{e.preventDefault();go(e.dataTransfer.files)};
