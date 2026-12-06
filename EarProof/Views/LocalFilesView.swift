@@ -100,7 +100,7 @@ struct LocalFilesView: View {
                 if !c.local.tracks.isEmpty { Text("\(c.local.tracks.count)").font(.title2).foregroundStyle(.secondary) }
                 Spacer()
                 if !c.local.tracks.isEmpty {
-                    Button { addAll() } label: { Label(allSelected ? "All in sitting" : "Add all to sitting", systemImage: allSelected ? "checkmark" : "plus").lineLimit(1) }
+                    Button { addAll() } label: { Label(allSelected ? "All added" : "Add all", systemImage: allSelected ? "checkmark" : "plus").lineLimit(1) }
                         .disabled(allSelected || c.maxReached)
                     Button { confirmRemoveAll = true } label: { Label("Remove all", systemImage: "trash").lineLimit(1) }
                 }

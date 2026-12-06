@@ -10,9 +10,11 @@ EarProof is a small, single-purpose tvOS app written in SwiftUI. Its only third-
 
 | Pick songs | Listen and rank |
 | --- | --- |
-| ![Pick songs: your sitting panel, search, genre and mood browsing, and shelves of songs](screenshots/01-pick-songs.png) | ![Listen and rank: four hidden versions A to D, each with its own rank button](screenshots/02-listening.png) |
+| ![Pick songs: your sitting panel, search, browse tabs and shelves of songs with Add 10 buttons](screenshots/01-pick-songs.png) | ![Listen and rank: four hidden versions A to D, each with its own rank button](screenshots/02-listening.png) |
 | **Live analyser** | **Results** |
 | ![Analyser: live spectrum, levels and playback details](screenshots/03-analyser.png) | ![Results: score gauge, where your hearing stops, hit rate per quality and confusion grid](screenshots/04-results.png) |
+| **My files** | |
+| ![My files: QR code to send FLAC files from a phone, live upload status, and the files with their format details](screenshots/05-my-files.png) | |
 
 ## How the test stays fair
 
