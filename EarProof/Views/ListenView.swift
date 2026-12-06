@@ -74,13 +74,15 @@ struct ListenView: View {
                         Button { c.skip() } label: { Label("Skip", systemImage: "forward.end").lineLimit(1) }
                         Button { c.next() } label: {
                             Label {
-                                Text("Next")
+                                Text(c.index + 1 < c.trials.count ? "Next" : "Finish")
                             } icon: {
                                 // Spinner while the following song is still being prepared in the background.
                                 if c.index + 1 < c.trials.count && !c.nextIsReady {
                                     ProgressView()
-                                } else {
+                                } else if c.index + 1 < c.trials.count {
                                     Image(systemName: "chevron.right")
+                                } else {
+                                    Image(systemName: "flag.checkered")
                                 }
                             }.lineLimit(1)
                         }
