@@ -10,7 +10,7 @@ Everything marked **You** needs your Apple ID, your hardware or your decision; C
 
 ## 1. You – record the demo on a real Apple TV
 - Install the build on the Apple TV (Xcode → Run on device, or TestFlight).
-- Record the screen: capture card on the HDMI output, or Xcode → Window → Devices and Simulators → your Apple TV → Open Console is NOT enough; use a capture card or a Mac that can mirror the Apple TV.
+- Record the screen: an HDMI capture card between the Apple TV and the TV, recording on a Mac. A phone filming the TV is a last resort.
 - Show, in order: launch → Quick pick 5 songs → Start listening → Preparing → Listen (switch A–D, rank, Next) → score screen → open a song detail → Settings (Diagnostics log).
 - Keep it 2–4 minutes. No login, user content or purchases exist, so none are needed.
 
