@@ -24,7 +24,6 @@ final class PlaybackEngine {
     private var length: AVAudioFramePosition = 0
     private var startFrame: AVAudioFramePosition = 0
     private var generation = 0
-    private var fadeTimer: DispatchSourceTimer?
 
     private(set) var isPlaying = false
     private(set) var atEnd = false
@@ -84,7 +83,6 @@ final class PlaybackEngine {
 
     func teardown() {
         generation += 1
-        fadeTimer?.cancel(); fadeTimer = nil
         if tapInstalled { engine.mainMixerNode.removeTap(onBus: 0); tapInstalled = false }
         players.forEach { $0.stop(); engine.detach($0) }
         players.removeAll(); files.removeAll()
@@ -169,28 +167,14 @@ final class PlaybackEngine {
         isPlaying = false; atEnd = true
     }
 
-    // MARK: version switching (5 ms equal-power crossfade, timing untouched)
+    // MARK: version switching (instant cut, timing untouched)
 
+    /// Hard cut: the new version takes over at the next render cycle. Every slot is set, so a quick
+    /// run across A-D can never leave two versions playing at once. The versions are sample-aligned,
+    /// so the cut keeps the waveform continuous apart from the (small) coding difference.
     func select(slot: Int) {
         guard slot != selectedSlot, players.indices.contains(slot) else { return }
-        let old = selectedSlot
         selectedSlot = slot
-        fadeTimer?.cancel()
-        let steps = 5
-        var k = 0
-        let t = DispatchSource.makeTimerSource(queue: .main)
-        t.schedule(deadline: .now(), repeating: .milliseconds(1), leeway: .microseconds(100))
-        t.setEventHandler { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                k += 1
-                let x = Float(k) / Float(steps) * .pi / 2
-                self.players[old].volume = self.gains[old] * cos(x)
-                self.players[slot].volume = self.gains[slot] * sin(x)
-                if k >= steps { self.fadeTimer?.cancel(); self.fadeTimer = nil }
-            }
-        }
-        fadeTimer = t
-        t.resume()
+        for (i, p) in players.enumerated() { p.volume = i == slot ? gains[i] : 0 }
     }
 }

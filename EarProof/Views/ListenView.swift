@@ -212,7 +212,7 @@ struct NerdPanel: View {
                     row("Position", String(format: "%.1f s", c.engine.position))
                     row("Length", String(format: "%.1f s", c.engine.duration))
                     row("Engine", "4 nodes, 32-bit float")
-                    row("Switch fade", "5 ms equal-power")
+                    row("Switching", "instant cut")
                     row("Level matching", "always on (RMS)")
                     row("Switches", "\(c.trial.switches)")
                     row("Output", c.outputRoute())
