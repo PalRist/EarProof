@@ -216,9 +216,9 @@ enum UploadPage {
     static let html = """
     <!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
     <title>EarProof – add FLAC files</title>
-    <style>body{font:17px -apple-system,Helvetica,sans-serif;background:#1e1b4b;color:#eee;margin:0;padding:24px;max-width:640px;margin:auto}
-    h1{margin-top:0}.drop{border:2px dashed #a78bfa;border-radius:16px;padding:40px;text-align:center}
-    button{font:inherit;padding:12px 20px;border-radius:12px;border:0;background:#a78bfa;color:#111}
+    <style>body{font:17px -apple-system,Helvetica,sans-serif;background:linear-gradient(#33373e,#2a2824) fixed;color:#eee;margin:0;padding:24px;max-width:640px;margin:auto;min-height:100vh}
+    h1{margin-top:0}.drop{border:2px dashed #8e8e93;border-radius:16px;padding:40px;text-align:center}
+    button{font:inherit;padding:12px 20px;border-radius:12px;border:0;background:#e5e5ea;color:#111}
     li{margin:8px 0}progress{width:100%}.err{color:#fca5a5}.ok{color:#86efac}</style></head><body>
     <h1>EarProof</h1><p>Send FLAC files to your Apple TV. Only lossless FLAC works.</p>
     <div class="drop" id="drop"><p>Drop FLAC files here</p><input type="file" id="f" accept=".flac,audio/flac" multiple hidden>
