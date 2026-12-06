@@ -6,6 +6,7 @@ import Combine
 struct ListenView: View {
     @Environment(SittingController.self) private var c
     @FocusState private var focus: Int?     // 0...3 = A...D
+    @FocusState private var nextFocused: Bool
     @State private var position = 0.0
     @State private var confirmExit = false
     private let clock = Timer.publish(every: 0.25, on: .main, in: .common).autoconnect()
@@ -67,12 +68,13 @@ struct ListenView: View {
                     }
                     .focusSection()
                     HStack(spacing: 24) {
+                        Button { confirmExit = true } label: { Label("Exit", systemImage: "xmark.circle").lineLimit(1) }
                         Button { c.previous() } label: { Label("Previous", systemImage: "chevron.left").lineLimit(1) }
                             .disabled(!c.hasPrevious)
                         Button { c.skip() } label: { Label("Skip", systemImage: "forward.end").lineLimit(1) }
                         Button { c.next() } label: { Label("Next", systemImage: "chevron.right").lineLimit(1) }
                             .disabled(!c.canNext)
-                        Button(role: .destructive) { confirmExit = true } label: { Label("Exit", systemImage: "xmark.circle").lineLimit(1) }
+                            .focused($nextFocused)
                     }
                     // Own focus section: moving down from Analyser lands on the nearest enabled button
                     // (e.g. Skip when Previous is disabled) instead of finding nothing straight below.
@@ -136,7 +138,17 @@ struct ListenView: View {
             .buttonStyle(.card)
             .focused($focus, equals: slot)
 
-            Button { c.cycleLabel(tile: slot) } label: {
+            Button {
+                let wasRanked = c.trial.isLabelled
+                c.cycleLabel(tile: slot)
+                // The last rank just completed the set: move the cursor to Next.
+                if !wasRanked && c.trial.isLabelled {
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(100))   // let Next become enabled first
+                        nextFocused = true
+                    }
+                }
+            } label: {
                 Text(label?.title ?? "Rank")
                     .font(.callout.weight(label == nil ? .regular : .bold))
                     .lineLimit(1).minimumScaleFactor(0.6)
