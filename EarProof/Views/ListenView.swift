@@ -72,7 +72,18 @@ struct ListenView: View {
                         Button { c.previous() } label: { Label("Previous", systemImage: "chevron.left").lineLimit(1) }
                             .disabled(!c.hasPrevious)
                         Button { c.skip() } label: { Label("Skip", systemImage: "forward.end").lineLimit(1) }
-                        Button { c.next() } label: { Label("Next", systemImage: "chevron.right").lineLimit(1) }
+                        Button { c.next() } label: {
+                            Label {
+                                Text("Next")
+                            } icon: {
+                                // Spinner while the following song is still being prepared in the background.
+                                if c.index + 1 < c.trials.count && !c.nextIsReady {
+                                    ProgressView()
+                                } else {
+                                    Image(systemName: "chevron.right")
+                                }
+                            }.lineLimit(1)
+                        }
                             .disabled(!c.canNext)
                             .focused($nextFocused)
                     }
