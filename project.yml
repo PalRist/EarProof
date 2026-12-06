@@ -33,7 +33,7 @@ targets:
         CODE_SIGN_STYLE: Automatic
         DEVELOPMENT_TEAM: $(DEVELOPMENT_TEAM)
         HEADER_SEARCH_PATHS: "$(SRCROOT)/ThirdParty/lame-3.100 $(SRCROOT)/ThirdParty/lame-3.100/include $(SRCROOT)/ThirdParty/lame-3.100/libmp3lame"
-        GCC_PREPROCESSOR_DEFINITIONS: "HAVE_CONFIG_H=1 LAME_LIBRARY_BUILD=1 $(inherited)"
+        GCC_PREPROCESSOR_DEFINITIONS: "HAVE_CONFIG_H=1 LAME_LIBRARY_BUILD=1"
         GCC_WARN_INHIBIT_ALL_WARNINGS: YES
         GCC_OPTIMIZATION_LEVEL: "3"          # encoding is far too slow at -O0, even in Debug
         CLANG_WARN_STRICT_PROTOTYPES: NO
