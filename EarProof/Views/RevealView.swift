@@ -76,7 +76,7 @@ struct RevealView: View {
 
     private func bar(_ label: String, _ value: Double, guess: Double) -> some View {
         HStack(spacing: 16) {
-            Text(label).frame(width: 190, alignment: .leading)
+            Text(label).lineLimit(1).frame(width: 250, alignment: .leading)
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
                     Capsule().fill(.quaternary)
@@ -85,7 +85,7 @@ struct RevealView: View {
                 }
             }
             .frame(height: 18)
-            Text("\(Int((value * 100).rounded()))%").monospacedDigit().frame(width: 70, alignment: .trailing)
+            Text("\(Int((value * 100).rounded()))%").monospacedDigit().lineLimit(1).frame(width: 100, alignment: .trailing)
         }
     }
 
