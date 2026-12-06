@@ -46,7 +46,8 @@ struct JamendoClient {
     }
 
     /// Raw page of results, already filtered by checks 1 and 2 (download allowed, FLAC link present).
-    func page(search: String?, order: String, limit: Int, offset: Int, tags: String? = nil) async throws -> [Track] {
+    func page(search: String?, order: String, limit: Int, offset: Int, tags: String? = nil,
+              extra: [String: String] = [:]) async throws -> [Track] {
         var c = URLComponents(string: Self.base)!
         var items = [
             URLQueryItem(name: "client_id", value: clientID),
@@ -60,6 +61,7 @@ struct JamendoClient {
         ]
         if let s = search, !s.isEmpty { items.append(URLQueryItem(name: "search", value: s)) }
         if let t = tags { items.append(URLQueryItem(name: "tags", value: t)) }
+        for (k, v) in extra.sorted(by: { $0.key < $1.key }) { items.append(URLQueryItem(name: k, value: v)) }   // sorted: stable cache key
         c.queryItems = items
         let data = try await Self.cachedData(c.url!)
         let r = try JSONDecoder().decode(Response.self, from: data)
@@ -88,11 +90,11 @@ struct JamendoClient {
         let results: [Playlist]
     }
 
-    /// Tracks of the playlist in playlist order, filtered by checks 1 and 2.
-    func playlist() async throws -> [Track] {
+    /// Tracks of a Jamendo playlist in playlist order, filtered by checks 1 and 2.
+    func playlist(_ id: String = playlistID) async throws -> [Track] {
         var c = URLComponents(string: "https://api.jamendo.com/v3.0/playlists/tracks/")!
         c.queryItems = [URLQueryItem(name: "client_id", value: clientID), URLQueryItem(name: "format", value: "json"),
-                        URLQueryItem(name: "id", value: Self.playlistID), URLQueryItem(name: "audiodlformat", value: "flac")]
+                        URLQueryItem(name: "id", value: id), URLQueryItem(name: "audiodlformat", value: "flac")]
         let data = try await Self.cachedData(c.url!)
         let r = try JSONDecoder().decode(PlaylistResponse.self, from: data)
         return (r.results.first?.tracks ?? []).compactMap { i in
@@ -100,6 +102,43 @@ struct JamendoClient {
             return Track(id: i.id, name: Self.unescape(i.name), artist: Self.unescape(i.artist_name),
                          imageURL: i.image.flatMap(URL.init(string:)), previewURL: i.audio.flatMap(URL.init(string:)),
                          flacURL: url, licence: Self.licenceName(i.license_ccurl))
+        }
+    }
+
+    struct PlaylistInfo: Identifiable, Hashable { let id: String; let name: String }
+
+    private struct PlaylistSearch: Decodable {
+        struct Item: Decodable { let id: String; let name: String }
+        let results: [Item]
+    }
+
+    /// Public Jamendo playlists whose name contains `name`.
+    func findPlaylists(_ name: String, limit: Int = 20) async throws -> [PlaylistInfo] {
+        var c = URLComponents(string: "https://api.jamendo.com/v3.0/playlists/")!
+        c.queryItems = [URLQueryItem(name: "client_id", value: clientID), URLQueryItem(name: "format", value: "json"),
+                        URLQueryItem(name: "limit", value: String(limit)), URLQueryItem(name: "namesearch", value: name)]
+        let data = try await Self.cachedData(c.url!)
+        let r = try JSONDecoder().decode(PlaylistSearch.self, from: data)
+        return r.results.map { PlaylistInfo(id: $0.id, name: Self.unescape($0.name)) }
+    }
+
+    /// Tracks by Jamendo ID (for shelves built from your own results), in the order given.
+    func tracks(ids: [String]) async throws -> [Track] {
+        let ids = Array(ids.filter { !$0.isEmpty && $0.allSatisfy(\.isNumber) }.prefix(100))
+        guard !ids.isEmpty else { return [] }
+        let found = try await page(search: nil, order: "relevance", limit: ids.count, offset: 0,
+                                   extra: ["id": ids.joined(separator: " ")])
+        let byID = Dictionary(found.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        return ids.compactMap { byID[$0] }
+    }
+
+    /// One shelf's songs. Only `.local` and `.history` need data from outside the client.
+    func tracks(for source: ShelfSource, limit: Int = 30) async throws -> [Track] {
+        switch source {
+        case .playlist(let id): return await usable(try await playlist(id))
+        case .query(let order, let tags, let extra):
+            return await usable(try await page(search: nil, order: order, limit: limit, offset: 0, tags: tags, extra: extra))
+        case .local, .history: return []
         }
     }
 
@@ -136,6 +175,18 @@ struct JamendoClient {
 
     /// Default shelf: the curated playlist.
     func featured() async throws -> [Track] { await usable(try await playlist()) }
+
+    /// Quick pick from a tab's shelves: shelves in random order until there are enough songs, then
+    /// shuffled. Stops early, so a tab with many shelves (Genres) costs only a few requests.
+    /// Returns fewer than `n` when the shelves run out.
+    func quickPick(_ n: Int, from sources: [ShelfSource]) async -> [Track] {
+        var pool: [Track] = []
+        for s in sources.shuffled() where pool.count < n * 2 {
+            let more = (try? await tracks(for: s, limit: 50)) ?? []
+            pool += more.filter { t in !pool.contains(where: { $0.id == t.id }) }
+        }
+        return Array(pool.shuffled().prefix(n))
+    }
 
     /// Quick pick: random songs from the curated playlist; if it has fewer than `n`, top up with this week's trending.
     func quickPick(_ n: Int) async throws -> [Track] {
@@ -183,6 +234,76 @@ struct JamendoClient {
             if let d = try? Data(contentsOf: file) { return d }   // stale cache beats nothing
             throw error
         }
+    }
+}
+
+/// Where a shelf's songs come from.
+enum ShelfSource: Hashable {
+    case playlist(String)
+    case query(order: String, tags: String?, extra: [String: String])
+    case local                    // your own FLAC files
+    case history(HistoryShelf)    // built from saved sittings
+
+    static func top(_ order: String = "popularity_month", tags: String? = nil, _ extra: [String: String] = [:]) -> ShelfSource {
+        .query(order: order, tags: tags, extra: extra)
+    }
+}
+
+enum HistoryShelf: Hashable { case lastSitting, fooledYou }
+
+struct Shelf: Identifiable, Hashable {
+    let title: String
+    let source: ShelfSource
+    var id: String { title }
+}
+
+/// The pick screen's tabs and their shelves.
+enum BrowseTab: String, CaseIterable, Identifiable {
+    case forYou = "For you", revealing = "Revealing", trending = "Trending", genres = "Genres", moods = "Moods", mine = "Mine"
+    var id: String { rawValue }
+
+    /// One line under the tabs, where it helps.
+    var blurb: String? {
+        switch self {
+        case .revealing: "Acoustic instruments, cymbals, quiet passages and dense mixes make lossy coding easier to hear."
+        case .mine: "Your own FLAC files and any public Jamendo playlist."
+        default: nil
+        }
+    }
+
+    var shelves: [Shelf] {
+        switch self {
+        case .forYou:
+            [Shelf(title: JamendoClient.playlistTitle, source: .playlist(JamendoClient.playlistID)),
+             Shelf(title: "Songs that fooled you", source: .history(.fooledYou)),
+             Shelf(title: "Your last sitting", source: .history(.lastSitting)),
+             Shelf(title: "Featured on Jamendo", source: .top("popularity_month", ["featured": "1"]))]
+        case .revealing:
+            [Shelf(title: "Acoustic recordings", source: .top("popularity_month", ["acousticelectric": "acoustic"])),
+             Shelf(title: "Acoustic jazz", source: .top("popularity_month", tags: "jazz", ["acousticelectric": "acoustic"])),
+             Shelf(title: "Classical", source: .top("popularity_month", tags: "classical")),
+             Shelf(title: "Instrumental", source: .top("popularity_month", ["vocalinstrumental": "instrumental"])),
+             Shelf(title: "Quiet and slow", source: .top("popularity_month", ["speed": "verylow low", "acousticelectric": "acoustic"])),
+             Shelf(title: "Dense and loud", source: .top("popularity_month", ["fuzzytags": "rock metal electronic", "speed": "high veryhigh"]))]
+        case .trending:
+            [Shelf(title: "This week", source: .top("popularity_week")),
+             Shelf(title: "This month", source: .top("popularity_month")),
+             Shelf(title: "All time", source: .top("popularity_total")),
+             Shelf(title: "Newest releases", source: .top("releasedate_desc"))]
+        case .genres:
+            Browse.genres.map { Shelf(title: $0, source: .top(tags: Browse.tag($0))) }
+        case .moods:
+            Browse.moods.map { Shelf(title: $0, source: .top(tags: Browse.tag($0))) }
+            + [Shelf(title: "Slow", source: .top("popularity_month", ["speed": "verylow low"])),
+               Shelf(title: "Fast", source: .top("popularity_month", ["speed": "high veryhigh"]))]
+        case .mine:
+            [Shelf(title: "My files", source: .local)]
+        }
+    }
+
+    /// Jamendo shelves a tab's Quick pick draws from.
+    var quickPickSources: [ShelfSource] {
+        shelves.map(\.source).filter { if case .local = $0 { false } else if case .history = $0 { false } else { true } }
     }
 }
 

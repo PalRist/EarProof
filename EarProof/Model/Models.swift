@@ -113,6 +113,19 @@ enum HistoryStore {
 
     static func reset() { save([]) }
 
+    /// Jamendo IDs for the shelves built from your results, newest first, without repeats.
+    /// Fooled you: songs you ranked no better than chance (D of 4 or more; guessing averages 5).
+    static func songIDs(_ shelf: HistoryShelf) -> [String] {
+        let sittings = load().reversed()
+        let trials: [SongTrial]
+        switch shelf {
+        case .lastSitting: trials = sittings.first?.songs ?? []
+        case .fooledYou: trials = sittings.flatMap { $0.songs.filter { ($0.distance ?? 0) >= 4 } }
+        }
+        var seen = Set<String>()
+        return trials.map(\.song.jamendoID).filter { seen.insert($0).inserted }
+    }
+
     private static func save(_ all: [Sitting]) {
         guard let data = try? JSONEncoder().encode(all) else { return }
         UserDefaults.standard.set(data, forKey: key)

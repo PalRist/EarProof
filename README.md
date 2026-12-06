@@ -26,8 +26,9 @@ EarProof is a small, single-purpose tvOS app written in SwiftUI. Its only third-
 
 ## Features
 
-- Pick any number of songs, up to a limit the app enforces. Quick pick fills the sitting at random from a curated Jamendo playlist ("Fresh & New").
-- Search Jamendo, or browse by genre and mood.
+- Pick any number of songs, up to a limit the app enforces. Browse by tab: **For you** (curated "Fresh & New", Jamendo featured, your last sitting, songs that fooled you), **Revealing** (acoustic, jazz, classical, instrumental, quiet and dense material where lossy coding is easier to hear), **Trending**, **Genres**, **Moods** and **Mine** (your files, any public Jamendo playlist).
+- Every shelf has an "Add 10" button; Quick pick fills the sitting at random from the open tab's shelves.
+- Search Jamendo. Shelves load only when they come into view, and Jamendo responses are cached for 24 hours.
 - **Add your own FLAC files** from a phone or computer: the app runs a PIN-protected local web server only while its "My files" screen is open.
 - Instant switching between versions (a clean cut, no crossfade; all versions play in step), with restart and ±15 s seeking.
 - The next song is prepared in the background while the current one plays.
