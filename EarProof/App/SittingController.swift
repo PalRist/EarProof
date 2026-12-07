@@ -21,15 +21,15 @@ final class SittingController {
     private(set) var trials: [SongTrial] = []
     private(set) var index = 0
     private(set) var current: PreparedSong?
-    var prepareProgress: Double = 0
     private(set) var finished: Sitting?
-    private var tasks: [Int: Task<PreparedSong, Error>] = [:]
-    private var progressByIndex: [Int: Double] = [:]
-    /// Songs fully prepared (in the background or not) and still on disk.
-    private(set) var ready: Set<Int> = []
-    var nextIsReady: Bool { ready.contains(index + 1) }
+    /// Preparation of the song playing and the next one.
+    let queue = SongQueue()
+    var prepareProgress: Double { queue.progress(index) }
+    var nextIsReady: Bool { queue.isReady(index + 1) }
     private var outputNote: String?
     private var tick: Task<Void, Never>?
+    /// The audio output, kept up to date (asking the system every frame is wasteful).
+    private(set) var outputRoute = ""
 
     /// Currently focused version slot (0...3 = A...D).
     var focusSlot = 0
@@ -42,6 +42,11 @@ final class SittingController {
         phase = settings.effectiveClientID == nil ? .setup : .pick
         let info = Bundle.main.infoDictionary
         Diag.log("EarProof \(info?["CFBundleShortVersionString"] ?? "?") (\(info?["CFBundleVersion"] ?? "?")), \(ProcessInfo.processInfo.operatingSystemVersionString)")
+        outputRoute = routeDescription()
+        _ = NotificationCenter.default.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil,
+                                                   queue: .main) { @Sendable [weak self] _ in
+            MainActor.assumeIsolated { self?.outputRoute = self?.routeDescription() ?? "" }
+        }
     }
 
     var client: JamendoClient? { settings.effectiveClientID.map(JamendoClient.init) }
@@ -84,8 +89,7 @@ final class SittingController {
         trials = chosen.map { SongTrial(song: $0.ref, mapping: Self.shuffledTiers()) }
         index = 0
         finished = nil
-        tasks.values.forEach { $0.cancel() }      // a restart must not leave the old run writing into the cache
-        tasks = [:]; progressByIndex = [:]; ready = []
+        queue.reset(chosen)                       // a restart must not leave the old run writing into the cache
         outputNote = "Output: " + routeDescription()
         Diag.log("sitting start: \(chosen.count) songs, \(outputNote ?? "output unknown")")
         errorMessage = nil
@@ -108,30 +112,6 @@ final class SittingController {
         return a
     }
 
-    /// `background`: prepared ahead while another song plays, at low priority.
-    private func prepareTask(_ i: Int, background: Bool = false) -> Task<PreparedSong, Error>? {
-        guard tracks.indices.contains(i) else { return nil }
-        if let t = tasks[i] { return t }
-        let track = tracks[i]
-        let priority: TaskPriority = background ? .utility : .userInitiated
-        let t = Task(priority: priority) { [weak self] in
-            let song = try await SongPreparer.prepare(track, priority: priority) { p in
-                Task { @MainActor in
-                    guard let self else { return }
-                    let p = max(p, self.progressByIndex[i] ?? 0)      // updates can arrive out of order
-                    self.progressByIndex[i] = p
-                    if self.index == i { self.prepareProgress = p }
-                }
-            }
-            // A cancelled run's files may already be evicted: don't mark it ready.
-            try Task.checkCancellation()
-            await MainActor.run { _ = self?.ready.insert(i) }
-            return song
-        }
-        tasks[i] = t
-        return t
-    }
-
     func go(to i: Int) {
         guard trials.indices.contains(i) else { return }
         index = i
@@ -139,15 +119,11 @@ final class SittingController {
         tick?.cancel()
         engine.teardown()
         current = nil
-        prepareProgress = progressByIndex[i] ?? 0
         // Already prepared in the background: go straight to the song, no Preparing screen.
-        if !ready.contains(i) { phase = .preparing }
-        let neighbours = Set([i, i + 1].filter { tracks.indices.contains($0) }.map { tracks[$0].id })
-        SongPreparer.evict(keeping: neighbours)
-        ready = ready.filter { $0 == i || $0 == i + 1 }
-        for k in tasks.keys where !(k == i || k == i + 1) { tasks[k]?.cancel(); tasks[k] = nil }
+        if !queue.isReady(i) { phase = .preparing }
+        queue.focus(on: i)
 
-        guard let task = prepareTask(i) else { return }
+        guard let task = queue.task(i) else { return }
         Task {
             do {
                 let song = try await task.value
@@ -162,15 +138,16 @@ final class SittingController {
                     self.abort("Song \(i + 1) (\(self.tracks[i].name)): \(error.localizedDescription)")
                     return
                 }
-                _ = self.prepareTask(i + 1, background: true)     // prepare the next one at low priority
+                self.queue.task(i + 1, background: true)        // prepare the next one at low priority
             } catch PrepError.lossySource {
+                guard self.index == i else { return }
                 self.trials[i].skipped = true
                 self.trials[i].note = "Flagged: source looks lossy, skipped"
-                self.tasks[i] = nil
+                self.queue.forget(i)
                 if i + 1 < self.trials.count { self.go(to: i + 1) } else { self.finish() }
             } catch is CancellationError {
                 // A cancelled run that is still the current one would otherwise sit on "Preparing" forever.
-                if self.tasks[i] == task, self.index == i, self.phase == .preparing {
+                if self.queue.isCurrent(task, for: i), self.index == i, self.phase == .preparing {
                     Diag.error("song \(i + 1): preparation was cancelled unexpectedly")
                     self.abort("Song \(i + 1) (\(self.tracks[i].name)): preparation was interrupted. Try again.")
                 }
@@ -188,7 +165,7 @@ final class SittingController {
         Diag.error("song \(i + 1) (\(tracks[i].name)) skipped: \(why)")
         trials[i].skipped = true
         trials[i].note = "Skipped: \(why)"
-        tasks[i] = nil
+        queue.forget(i)
         if i + 1 < trials.count {
             go(to: i + 1)
         } else if trials.contains(where: { !$0.skipped }) {
@@ -205,8 +182,7 @@ final class SittingController {
         showDetails = false
         if showNerd { trials[index].nerdInfoViewed = true }
         trials[index].measuredKbps = trial.mapping.map { Int((song.kbps[$0] ?? 0).rounded()) }
-        let played = PlaybackEngine.playbackGains(trial.mapping.map { song.gains[$0] ?? 1 })
-        trials[index].gainDB = played.map { 20 * log10(Double($0)) }
+        trials[index].gainDB = Levels.playbackGains(song, trial.mapping).map { 20 * log10(Double($0)) }
         let slotTiers = trial.mapping            // slots 0...3 = versions A...D
         let mine = index
         try await engine.load(song, slotTiers: slotTiers, initialSlot: focusSlot)
@@ -235,8 +211,7 @@ final class SittingController {
     func discardSession() {
         showNerd = false; engine.analyzer.enabled = false
         tick?.cancel(); engine.teardown()
-        tasks.values.forEach { $0.cancel() }; tasks = [:]
-        SongPreparer.evict(keeping: [])
+        queue.cancelAll(evict: true)
         errorMessage = nil
         phase = .pick
     }
@@ -244,7 +219,7 @@ final class SittingController {
     func abort(_ message: String) {
         showNerd = false; engine.analyzer.enabled = false
         tick?.cancel(); engine.teardown()
-        tasks.values.forEach { $0.cancel() }; tasks = [:]
+        queue.cancelAll()
         Diag.error("session aborted: \(message)")
         errorMessage = message
         phase = .pick
@@ -272,8 +247,6 @@ final class SittingController {
         engine.analyzer.enabled = showNerd
         if showNerd { trials[index].nerdInfoViewed = true }
     }
-
-    func outputRoute() -> String { routeDescription() }
 
     /// Rank button under a tile: next quality not used by another tile
     /// (Lossless -> 320 -> 256 -> 128 -> unlabelled). Never changes the sound.
@@ -315,8 +288,7 @@ final class SittingController {
     func finish() {
         showNerd = false; engine.analyzer.enabled = false
         tick?.cancel(); engine.teardown()
-        tasks.values.forEach { $0.cancel() }; tasks = [:]
-        SongPreparer.evict(keeping: [])
+        queue.cancelAll(evict: true)
         // Songs left unlabelled count as skipped.
         for i in trials.indices where !trials[i].isLabelled { trials[i].skipped = true }
         let sitting = Sitting(id: UUID(), date: Date(), encoderProfile: encoderProfileVersion, songs: trials, outputNote: outputNote)

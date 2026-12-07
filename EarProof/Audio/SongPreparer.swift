@@ -21,6 +21,7 @@ struct PreparedSong {
     let files: [Tier: URL]
     let offsets: [Tier: Int]      // file frame that lines up with lossless frame 0
     let gains: [Tier: Float]      // level-matching gain (1 = unchanged)
+    let peaks: [Tier: Float]      // highest sample of each decoded version, before any gain
     let sampleRate: Double
     let frames: AVAudioFramePosition
     let sha256: String
@@ -55,6 +56,29 @@ enum PrepError: LocalizedError {
     }
 }
 
+/// What each version is played at.
+enum Levels {
+    /// Common headroom: decoded MP3 can overshoot where the lossless file does not, and an overshoot
+    /// that clips at the output would be a playback fault blamed on the codec.
+    static let headroom: Float = 0.891              // -1 dB
+
+    /// `raw`: loudness-matching gains; `peaks`: each version's highest sample before gain.
+    /// The matched levels are scaled down by one shared factor: at least 1 dB, more if a version
+    /// would still go over full scale. Relative levels never change.
+    static func playbackGains(raw: [Float], peaks: [Float]) -> [Float] {
+        let top = max(raw.max() ?? 1, 1)
+        let matched = raw.map { $0 / top }
+        let loudest = zip(matched, peaks).map { $0 * $1 }.max() ?? 0
+        let k = loudest > 0 ? min(headroom, 1 / loudest) : headroom
+        return matched.map { $0 * k }
+    }
+
+    /// Gains for the four slots of a prepared song.
+    static func playbackGains(_ song: PreparedSong, _ slotTiers: [Tier]) -> [Float] {
+        playbackGains(raw: slotTiers.map { song.gains[$0] ?? 1 }, peaks: slotTiers.map { song.peaks[$0] ?? 1 })
+    }
+}
+
 enum SongPreparer {
     static var cacheRoot: URL {
         FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("songs")
@@ -83,26 +107,9 @@ enum SongPreparer {
             try? fm.removeItem(at: dir)
             try fm.createDirectory(at: dir, withIntermediateDirectories: true)
 
-            // 1. download (Jamendo's storage sometimes times out: retry before giving up)
-            let source = dir.appendingPathComponent("source.flac")
-            if track.flacURL.isFileURL {
-                try fm.copyItem(at: track.flacURL, to: source)      // local file: no download
-            } else {
-                let attempts = 3
-                for attempt in 1...attempts {
-                    do {
-                        let (tmp, resp) = try await URLSession.shared.download(from: track.flacURL)
-                        if let h = resp as? HTTPURLResponse, !(200..<300).contains(h.statusCode) { throw PrepError.download }
-                        try fm.moveItem(at: tmp, to: source)
-                        break
-                    } catch {
-                        try Task.checkCancellation()
-                        Diag.error("prepare \(track.id): download attempt \(attempt)/\(attempts) failed: \(error.localizedDescription)")
-                        if attempt == attempts { throw error }
-                        try await Task.sleep(for: .seconds(Double(attempt) * 2))
-                    }
-                }
-            }
+            // 1. source: your own file where it is, or the FLAC download (kept for later sittings)
+            let downloaded = !track.flacURL.isFileURL
+            let source = downloaded ? try await download(track) : track.flacURL
             progress(0.25)
             try Task.checkCancellation()
             let bytes = (try? fm.attributesOfItem(atPath: source.path)[.size] as? NSNumber)?.int64Value ?? 0
@@ -110,7 +117,10 @@ enum SongPreparer {
             let sha = try sha256(of: source)
 
             let src: AVAudioFile
-            do { src = try AVAudioFile(forReading: source) } catch { throw PrepError.decode("FLAC unreadable") }
+            do { src = try AVAudioFile(forReading: source) } catch {
+                if downloaded { try? fm.removeItem(at: source) }     // a damaged download is fetched again next time
+                throw PrepError.decode("FLAC unreadable")
+            }
             let srcRate = src.processingFormat.sampleRate
             let srcChannels = src.processingFormat.channelCount
 
@@ -121,12 +131,14 @@ enum SongPreparer {
             // 2. one resample to <= 48 kHz; mono/multichannel -> stereo
             // MP3 supports 32, 44.1 and 48 kHz: anything else is resampled once, for every version alike.
             let rate = mp3Rate(for: srcRate)
-            var lossless = source
+            let lossless: URL
             if rate != srcRate || srcChannels != 2 {
                 lossless = dir.appendingPathComponent("lossless.m4a")
                 try convert(from: source, to: lossless, rate: rate,
                             settings: [AVFormatIDKey: kAudioFormatAppleLossless, AVSampleRateKey: rate,
                                        AVNumberOfChannelsKey: 2, AVEncoderBitDepthHintKey: 24])
+            } else {
+                lossless = source
             }
             progress(0.4)
             try Task.checkCancellation()
@@ -171,18 +183,24 @@ enum SongPreparer {
             try Task.checkCancellation()
             Diag.log("prepare \(track.id): aligned, offsets \(Tier.lossy.map { offsets[$0] ?? 0 }), \(took())")
 
-            // 5. level-match to lossless
+            // 5. level-match to lossless: same integrated loudness (ITU-R BS.1770), peaks for headroom
+            let ref0 = try loudness(of: lossless)
             var gains: [Tier: Float] = [.lossless: 1]
-            let refRMS = try rms(of: lossless)
+            var peaks: [Tier: Float] = [.lossless: ref0.peak]
             for (n, tier) in Tier.lossy.enumerated() {
-                let r = try rms(of: files[tier]!)
-                gains[tier] = r > 0 ? Float(min(refRMS / r, 4)) : 1
+                let m = try loudness(of: files[tier]!)
+                gains[tier] = loudnessGain(reference: ref0.lufs, measured: m.lufs)
+                peaks[tier] = m.peak
                 progress(0.85 + 0.1 * Double(n + 1) / Double(Tier.lossy.count))
             }
             try Task.checkCancellation()
 
-            defer { progress(1); Diag.log("prepare \(track.id): done in \(took()), kbps \(Tier.lossy.map { Int(kbps[$0] ?? 0) }), gains \(Tier.lossy.map { String(format: "%.3f", gains[$0] ?? 1) })") }
-            return PreparedSong(trackID: track.id, dir: dir, files: files, offsets: offsets, gains: gains,
+            defer {
+                progress(1)
+                let db = Tier.lossy.map { String(format: "%+.2f", 20 * log10(Double(gains[$0] ?? 1))) }
+                Diag.log("prepare \(track.id): done in \(took()), kbps \(Tier.lossy.map { Int(kbps[$0] ?? 0) }), loudness \(String(format: "%.1f", ref0.lufs)) LUFS, gains dB \(db)")
+            }
+            return PreparedSong(trackID: track.id, dir: dir, files: files, offsets: offsets, gains: gains, peaks: peaks,
                                 sampleRate: ref.processingFormat.sampleRate, frames: ref.length, sha256: sha, kbps: kbps,
                                 info: Dictionary(uniqueKeysWithValues: try files.map { ($0.key, try trackInfo($0.value)) }),
                                 sourceInfo: try trackInfo(source))
@@ -196,6 +214,148 @@ enum SongPreparer {
         if [32_000, 44_100, 48_000].contains(src) { return src }
         if src.truncatingRemainder(dividingBy: 11_025) == 0 { return 44_100 }
         return 48_000
+    }
+
+    // MARK: downloads (kept between sittings)
+
+    /// Downloaded FLAC files, one per Jamendo track. Kept for later sittings ("Restart with same songs"
+    /// needs no new download). tvOS may clear the caches folder when storage runs low; Settings can too.
+    static var downloadsRoot: URL {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("downloads")
+    }
+
+    static func downloadedFile(for id: String) -> URL { downloadsRoot.appendingPathComponent("\(id).flac") }
+
+    /// Total size of the kept downloads, in bytes.
+    static func downloadsSize() -> Int64 {
+        let fm = FileManager.default
+        let files = (try? fm.contentsOfDirectory(at: downloadsRoot, includingPropertiesForKeys: [.fileSizeKey])) ?? []
+        return files.reduce(0) { $0 + Int64((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
+    }
+
+    static func clearDownloads() { try? FileManager.default.removeItem(at: downloadsRoot) }
+
+    /// The track's FLAC: from the kept downloads, or fetched now (Jamendo's storage sometimes times out,
+    /// so it retries before giving up). Only a complete file is ever kept.
+    static func download(_ track: Track) async throws -> URL {
+        let fm = FileManager.default
+        let dest = downloadedFile(for: track.id)
+        if hasFLACHeader(dest) {
+            Diag.log("prepare \(track.id): using the kept download")
+            return dest
+        }
+        try? fm.removeItem(at: dest)
+        try fm.createDirectory(at: downloadsRoot, withIntermediateDirectories: true)
+        let attempts = 3
+        for attempt in 1...attempts {
+            do {
+                let (tmp, resp) = try await URLSession.shared.download(from: track.flacURL)
+                defer { try? fm.removeItem(at: tmp) }
+                if let h = resp as? HTTPURLResponse, !(200..<300).contains(h.statusCode) { throw PrepError.download }
+                // A connection that closes early can leave a short file without any error.
+                let size = (try? fm.attributesOfItem(atPath: tmp.path)[.size] as? NSNumber)?.int64Value ?? -1
+                if resp.expectedContentLength > 0, size != resp.expectedContentLength { throw PrepError.download }
+                guard hasFLACHeader(tmp) else { throw PrepError.decode("download is not a FLAC file") }
+                try? fm.removeItem(at: dest)
+                try fm.moveItem(at: tmp, to: dest)
+                return dest
+            } catch {
+                try Task.checkCancellation()
+                Diag.error("prepare \(track.id): download attempt \(attempt)/\(attempts) failed: \(error.localizedDescription)")
+                if attempt == attempts { throw error }
+                try await Task.sleep(for: .seconds(Double(attempt) * 2))
+            }
+        }
+        throw PrepError.download
+    }
+
+    static func hasFLACHeader(_ url: URL) -> Bool {
+        guard let h = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? h.close() }
+        return (try? h.read(upToCount: 4)) == Data("fLaC".utf8)
+    }
+
+    // MARK: loudness (ITU-R BS.1770-4, the measure behind EBU R128 and streaming loudness targets)
+
+    /// Integrated loudness in LUFS (K-weighted, gated over 400 ms blocks) and the highest sample.
+    /// Plain RMS is ruled by the bass, where the ear is least sensitive, and by silence; K-weighting
+    /// turns the low end down and the presence range up, and gating leaves out quiet passages, so
+    /// equal LUFS is much closer to "sounds equally loud".
+    static func loudness(of url: URL) throws -> (lufs: Double, peak: Float) {
+        let f = try AVAudioFile(forReading: url)
+        let fs = f.processingFormat.sampleRate
+        let chans = Int(f.processingFormat.channelCount)
+        guard let setup = vDSP_biquad_CreateSetupD(kWeighting(rate: fs), 2) else { throw PrepError.decode("filter") }
+        defer { vDSP_biquad_DestroySetupD(setup) }
+        var delays = [[Double]](repeating: [Double](repeating: 0, count: 2 * 2 + 2), count: chans)
+        let cap: AVAudioFrameCount = 65_536
+        let buf = AVAudioPCMBuffer(pcmFormat: f.processingFormat, frameCapacity: cap)!
+        var x = [Double](repeating: 0, count: Int(cap)), y = x, sq = x, sum = x
+        let sub = max(1, Int((fs / 10).rounded()))       // 100 ms
+        var subEnergy: [Double] = []
+        var carry = 0.0, carried = 0
+        var peak: Float = 0
+        while f.framePosition < f.length {
+            try f.read(into: buf)
+            let n = Int(buf.frameLength)
+            if n == 0 { break }
+            vDSP_vclrD(&sum, 1, vDSP_Length(n))
+            for c in 0..<chans {
+                let ch = buf.floatChannelData![c]
+                var p: Float = 0
+                vDSP_maxmgv(ch, 1, &p, vDSP_Length(n)); peak = max(peak, p)
+                vDSP_vspdp(ch, 1, &x, 1, vDSP_Length(n))
+                vDSP_biquadD(setup, &delays[c], x, 1, &y, 1, vDSP_Length(n))
+                vDSP_vsqD(y, 1, &sq, 1, vDSP_Length(n))
+                sum.withUnsafeMutableBufferPointer { s in vDSP_vaddD(s.baseAddress!, 1, sq, 1, s.baseAddress!, 1, vDSP_Length(n)) }
+            }
+            // Sum of the channels' mean squares per 100 ms, carried across buffer edges.
+            var i = 0
+            while i < n {
+                let take = min(sub - carried, n - i)
+                var s = 0.0
+                sum.withUnsafeBufferPointer { vDSP_sveD($0.baseAddress! + i, 1, &s, vDSP_Length(take)) }
+                carry += s; carried += take; i += take
+                if carried == sub { subEnergy.append(carry / Double(sub)); carry = 0; carried = 0 }
+            }
+        }
+        return (gatedLoudness(subEnergy), peak)
+    }
+
+    /// BS.1770 gating over 100 ms energies: 400 ms blocks with 75% overlap, an absolute gate at
+    /// -70 LUFS, then a relative gate 10 LU below the loudness of what passed it.
+    static func gatedLoudness(_ sub: [Double]) -> Double {
+        func lufs(_ z: Double) -> Double { -0.691 + 10 * log10(max(z, 1e-20)) }
+        let blocks: [Double] = sub.count >= 4
+            ? (0...(sub.count - 4)).map { (sub[$0] + sub[$0 + 1] + sub[$0 + 2] + sub[$0 + 3]) / 4 }
+            : (sub.isEmpty ? [] : [sub.reduce(0, +) / Double(sub.count)])
+        let loudEnough = blocks.filter { lufs($0) > -70 }
+        guard !loudEnough.isEmpty else { return -.infinity }
+        let relative = lufs(loudEnough.reduce(0, +) / Double(loudEnough.count)) - 10
+        let gated = loudEnough.filter { lufs($0) > relative }
+        return lufs(gated.reduce(0, +) / Double(gated.count))
+    }
+
+    /// K-weighting at any sample rate as two biquads [b0, b1, b2, a1, a2]: the head's high-shelf, then
+    /// the RLB high-pass. Coefficients from the BS.1770 analog prototypes (as in libebur128).
+    static func kWeighting(rate fs: Double) -> [Double] {
+        var k = tan(.pi * 1681.974450955533 / fs)
+        let q1 = 0.7071752369554196
+        let vh = pow(10, 3.999843853973347 / 20), vb = pow(vh, 0.4996667741545416)
+        var a0 = 1 + k / q1 + k * k
+        let shelf = [(vh + vb * k / q1 + k * k) / a0, 2 * (k * k - vh) / a0, (vh - vb * k / q1 + k * k) / a0,
+                     2 * (k * k - 1) / a0, (1 - k / q1 + k * k) / a0]
+        k = tan(.pi * 38.13547087602444 / fs)
+        let q2 = 0.5003270373238773
+        a0 = 1 + k / q2 + k * k
+        let highPass = [1, -2, 1, 2 * (k * k - 1) / a0, (1 - k / q2 + k * k) / a0]
+        return shelf + highPass
+    }
+
+    /// Gain that brings `measured` to the `reference` loudness (at most +12 dB; 1 if either is silent).
+    static func loudnessGain(reference: Double, measured: Double) -> Float {
+        guard reference.isFinite, measured.isFinite else { return 1 }
+        return Float(min(pow(10, (reference - measured) / 20), 4))
     }
 
     // MARK: encode
@@ -336,24 +496,6 @@ enum SongPreparer {
         for i in 0..<c { vDSP.add(out, UnsafeBufferPointer(start: ch[i], count: n), result: &out) }
         if c > 1 { vDSP.multiply(1 / Float(c), out, result: &out) }
         return out
-    }
-
-    /// Whole-file RMS, streamed.
-    static func rms(of url: URL) throws -> Double {
-        let f = try AVAudioFile(forReading: url)
-        let buf = AVAudioPCMBuffer(pcmFormat: f.processingFormat, frameCapacity: 65_536)!
-        var sum = 0.0, count = 0.0
-        while f.framePosition < f.length {
-            try f.read(into: buf)
-            if buf.frameLength == 0 { break }
-            let n = vDSP_Length(buf.frameLength)
-            for c in 0..<Int(buf.format.channelCount) {
-                var s: Float = 0
-                vDSP_svesq(buf.floatChannelData![c], 1, &s, n)
-                sum += Double(s); count += Double(n)
-            }
-        }
-        return count > 0 ? (sum / count).squareRoot() : 0
     }
 
     /// Sharp cut-off check: lots of energy at 10-15 kHz but almost none above 16.5 kHz.

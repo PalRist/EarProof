@@ -6,6 +6,7 @@ struct SettingsView: View {
     @State private var id = ""
     @State private var status: String?
     @State private var testing = false
+    @State private var downloads: Int64?
 
     var body: some View {
         NavigationStack {
@@ -29,6 +30,18 @@ struct SettingsView: View {
                          : "Using your own client ID.")
                 }
                 Section {
+                    LabeledContent("Kept downloads", value: downloads.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "…")
+                    Button("Delete kept downloads", role: .destructive) {
+                        SongPreparer.clearDownloads()
+                        downloads = 0
+                    }
+                    .disabled(downloads == 0)
+                } header: {
+                    Text("Storage")
+                } footer: {
+                    Text("Songs you have listened to stay on this Apple TV, so a new sitting with them starts without downloading again. tvOS may also remove them when storage runs low.")
+                }
+                Section {
                     NavigationLink("Diagnostics log") { DiagnosticsView() }
                 } footer: {
                     Text("Recent events (stages, timings, errors) to help find problems. Stays on this Apple TV.")
@@ -47,6 +60,7 @@ struct SettingsView: View {
             .onExitCommand { onDone() }
             .background { PopupBackground() }
             .onAppear { id = c.settings.clientID ?? "" }
+            .task { downloads = await Task.detached { SongPreparer.downloadsSize() }.value }
         }
     }
 

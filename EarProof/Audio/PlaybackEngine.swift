@@ -43,16 +43,25 @@ final class PlaybackEngine {
         let nc = NotificationCenter.default
         // HDMI or receiver change, new output rate, AirPods...: the system stops the engine and the
         // players with it. Start again where we were.
-        _ = nc.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
+        _ = nc.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { @Sendable [weak self] _ in
             MainActor.assumeIsolated { self?.configurationChanged() }
         }
-        // Siri, another app taking the audio, going to the background.
-        _ = nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] n in
-            let type = (n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt).flatMap(AVAudioSession.InterruptionType.init)
-            let opts = (n.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt).map(AVAudioSession.InterruptionOptions.init) ?? []
-            let began = type == .began, resume = opts.contains(.shouldResume)
-            MainActor.assumeIsolated { self?.interrupted(began: began, shouldResume: resume) }
+        // Siri, another app taking the audio, going to the background: the session goes inactive,
+        // and later the system may recommend resuming.
+        _ = nc.addObserver(forName: AVAudioSession.didBecomeInactiveNotification, object: nil, queue: .main) { @Sendable [weak self] _ in
+            MainActor.assumeIsolated { self?.interrupted(began: true, shouldResume: false) }
         }
+        _ = nc.addObserver(forName: AVAudioSession.resumptionRecommendationNotification, object: nil, queue: .main) { @Sendable [weak self] n in
+            let context = n.userInfo?[AVAudioSession.resumptionContextKey] as? AVAudioSession.ResumptionContext
+            let resume = context?.recommendation == .shouldResume
+            MainActor.assumeIsolated { self?.interrupted(began: false, shouldResume: resume) }
+        }
+    }
+
+    /// The tap runs on an audio thread. Made outside the main actor so Swift 6 doesn't tie it to it
+    /// (a main-actor closure called from the audio thread stops the app).
+    private nonisolated static func tapBlock(_ a: SpectrumAnalyzer) -> AVAudioNodeTapBlock {
+        { buf, _ in a.process(buf) }
     }
 
     private func configurationChanged() {
@@ -60,7 +69,7 @@ final class PlaybackEngine {
         let wasPlaying = isPlaying
         let pos = wasPlaying ? lastPosition : position
         Diag.log("audio output changed (\(Int(outputSampleRate)) Hz): restarting at \(String(format: "%.1f", pos)) s")
-        engine.connect(engine.mainMixerNode, to: engine.outputNode, format: nil)
+        try? engine.connectNode(engine.mainMixerNode, to: engine.outputNode, format: nil)
         analyzer.rate = outputSampleRate
         do { engine.prepare(); try engine.start() } catch {
             Diag.error("audio engine restart failed (\((error as NSError).code))")
@@ -90,12 +99,6 @@ final class PlaybackEngine {
         }
     }
 
-    /// Gains actually applied: level-matching gains scaled so none boosts above unity.
-    static func playbackGains(_ raw: [Float]) -> [Float] {
-        let scale = 1 / max(raw.max() ?? 1, 1)
-        return raw.map { $0 * scale }
-    }
-
     /// slotTiers: tier played by each of the 4 slots.
     func load(_ song: PreparedSong, slotTiers: [Tier], initialSlot: Int) async throws {
         teardown()
@@ -108,7 +111,7 @@ final class PlaybackEngine {
 
         files = try slotTiers.map { try AVAudioFile(forReading: song.files[$0]!) }
         offsets = slotTiers.map { song.offsets[$0] ?? 0 }
-        gains = Self.playbackGains(slotTiers.map { song.gains[$0] ?? 1 })   // level matching is always on
+        gains = Levels.playbackGains(song, slotTiers)     // loudness matching (always on) and headroom
         rate = song.sampleRate
         length = song.frames
         duration = Double(length) / rate
@@ -123,8 +126,7 @@ final class PlaybackEngine {
         }
         selectedSlot = initialSlot
         analyzer.rate = engine.outputNode.outputFormat(forBus: 0).sampleRate
-        let a = analyzer
-        try? engine.mainMixerNode.__installTap(onBus: 0, bufferSize: 2048, format: nil, error: ()) { buf, _ in a.process(buf) }
+        try? engine.mainMixerNode.__installTap(onBus: 0, bufferSize: 2048, format: nil, error: (), block: Self.tapBlock(analyzer))
         tapInstalled = true
         engine.prepare()
         do { try engine.start() } catch {
@@ -217,7 +219,8 @@ final class PlaybackEngine {
         guard count > 0 else { return }
         if i == 0 {   // slot 0 is the clock and end-of-song signal
             p.scheduleSegment(f, startingFrame: src, frameCount: AVAudioFrameCount(count), at: nil,
-                              completionCallbackType: .dataPlayedBack) { [weak self] _ in
+                              completionCallbackType: .dataPlayedBack) { @Sendable [weak self] _ in
+                // Called on an audio thread: hop to the main actor.
                 Task { @MainActor in self?.finished(gen) }
             }
         } else {

@@ -19,7 +19,7 @@ EarProof is a small, single-purpose tvOS app written in SwiftUI. Its only third-
 ## How the test stays fair
 
 - **One source per song.** All four versions come from the same lossless FLAC. The Apple TV makes the lossy versions itself, with the same fixed encoder settings every time (LAME MP3, constant bitrate, quality 0, joint stereo).
-- **Level-matched.** Each version's loudness is measured over the whole song and matched to the lossless one. This is always on, because louder sounds better.
+- **Level-matched.** Each version's integrated loudness (ITU-R BS.1770, the measure behind EBU R128) is measured over the whole song and matched to the lossless one. This is always on, because louder sounds better. All four then play at least 1 dB below full scale (more if a decoded MP3 overshoots), so no version clips at the output.
 - **Sample-aligned.** Versions are aligned by cross-correlation, so switching changes the sound and never the timing. A song that can't be aligned cleanly is refused.
 - **Bitrate-checked.** Each encode's measured bitrate must be within 2% of its target before the test starts.
 - **Randomised per song.** A–D are shuffled with a Fisher–Yates shuffle on the system random number generator, and the assignment stays in memory until the results screen.
@@ -31,10 +31,10 @@ EarProof is a small, single-purpose tvOS app written in SwiftUI. Its only third-
 - Pick any number of songs, up to a limit the app enforces. Browse by tab: **For you** (curated "Fresh & New", Jamendo featured, your last sitting, songs that fooled you), **Revealing** (acoustic, jazz, classical, instrumental, quiet and dense material where lossy coding is easier to hear), **Trending**, **Genres**, **Moods** and **Mine** (your files, any public Jamendo playlist).
 - Every shelf has an "Add 10" button; Quick pick fills the sitting at random from the open tab's shelves.
 - Search Jamendo. Shelves load only when they come into view, and Jamendo responses are cached for 24 hours.
-- **Add your own FLAC files** from a phone or computer: the app runs a PIN-protected local web server only while its "My files" screen is open, and stops it after 10 wrong PINs.
+- **Add your own FLAC files** from a phone or computer: the app runs a PIN-protected local web server only while its "My files" screen is open, stops it after 10 wrong PINs, and drops an upload that sends nothing for 30 seconds.
 - Instant switching between versions (a clean cut, no crossfade; all versions play in step), with restart and ±15 s seeking.
-- The next song is prepared in the background while the current one plays.
-- A live **analyser** (spectrum, peak and RMS level, bandwidth, playback details). Encoding details such as codec and bitrate can be revealed on request, and the results screen flags songs where you looked.
+- The next song is prepared in the background while the current one plays. Downloaded songs are kept, so a new sitting with them starts without downloading again (Settings shows the space used and can clear it).
+- A live **analyser** (spectrum, peak and RMS level, playback details). Encoding details such as codec, bitrate and measured bandwidth can be revealed on request, and the results screen flags songs where you looked.
 - Results dashboard: score gauge, "where your hearing stops" per quality pair, hit rate per quality, confusion grid, per-song detail. History of the last 20 sittings is kept locally and in iCloud key-value storage.
 - Warns when audio goes out over Bluetooth, which re-encodes it and can hide differences.
 
@@ -66,7 +66,7 @@ cp Secrets.example.xcconfig Secrets.xcconfig
 # 2. Check that the Jamendo ID works
 scripts/check-jamendo.sh
 
-# 3. Generate the Xcode project and open it (`scripts/run-tests.sh` runs the scoring/encode/align checks on a Mac)
+# 3. Generate the Xcode project and open it (`scripts/run-tests.sh` runs the scoring, encode, align, loudness, queue and upload checks on a Mac)
 xcodegen generate
 open EarProof.xcodeproj
 ```
@@ -77,7 +77,7 @@ Choose an Apple TV simulator or device and run. The **client ID** is the short v
 
 ```
 EarProof/
-  App/       app entry and SittingController (the test state machine)
+  App/       app entry, SittingController (the test state machine), SongQueue (preparing songs ahead)
   Audio/     SongPreparer (download, transcode, align, level-match),
              PlaybackEngine (four players in step), SpectrumAnalyzer
   Jamendo/   API client, local FLAC library and upload server, settings, Keychain
@@ -94,7 +94,7 @@ The app icon is drawn in code: edit `scripts/generate-app-icon.swift` and run it
 ## Limits and honest caveats
 
 - Switching is sample-aligned and level-matched, but the test is only as good as your output chain. Use HDMI or a wired connection to a good system, not TV speakers or Bluetooth.
-- Files sent from a phone are kept in the app's cache, so tvOS may delete them when storage runs low.
+- Files sent from a phone and kept downloads live in the app's cache, so tvOS may delete them when storage runs low.
 - Some Jamendo tracks are licensed "no derivatives". EarProof makes temporary lossy copies on your device for a private listening test and never shares them.
 
 ## Third-party code

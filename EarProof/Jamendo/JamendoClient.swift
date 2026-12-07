@@ -146,26 +146,33 @@ struct JamendoClient {
         }
     }
 
-    /// Check 3: first bytes carry the `fLaC` signature.
-    func hasFLACSignature(_ track: Track) async -> Bool {
+    /// Check 3: first bytes carry the `fLaC` signature. nil: no answer (network), so nothing is learned.
+    func hasFLACSignature(_ track: Track) async -> Bool? {
         var req = URLRequest(url: track.flacURL)
         req.setValue("bytes=0-3", forHTTPHeaderField: "Range")
         req.timeoutInterval = 15
         guard let (bytes, resp) = try? await URLSession.shared.bytes(for: req),
-              (resp as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? false else { return false }
+              let status = (resp as? HTTPURLResponse)?.statusCode else { return nil }
+        if status == 404 || status == 410 { return false }          // no file: a definite no
+        guard (200..<300).contains(status) else { return nil }
         var head = [UInt8]()
-        do { for try await b in bytes { head.append(b); if head.count == 4 { break } } } catch { return false }
+        do { for try await b in bytes { head.append(b); if head.count == 4 { break } } } catch { return nil }
         return head == Array("fLaC".utf8)
     }
 
-    /// Tracks passing checks 1-3, probing signatures in parallel.
-    func usable(_ tracks: [Track]) async -> [Track] {
-        await withTaskGroup(of: (Int, Bool).self) { g in
-            for (i, t) in tracks.enumerated() { g.addTask { (i, await hasFLACSignature(t)) } }
-            var ok = Set<Int>()
-            for await (i, good) in g where good { ok.insert(i) }
-            return tracks.enumerated().filter { ok.contains($0.offset) }.map(\.element)
+    /// Tracks passing checks 1-3. Known answers come from the cache; the rest are probed in parallel
+    /// and remembered (a Jamendo file doesn't change, so neither does its answer).
+    func usable(_ tracks: [Track], cache: FLACCheckCache = .shared) async -> [Track] {
+        let known = await cache.results(for: tracks.map(\.id))
+        let unknown = tracks.filter { known[$0.id] == nil }
+        let probed: [String: Bool] = await withTaskGroup(of: (String, Bool?).self) { g in
+            for t in unknown { g.addTask { (t.id, await hasFLACSignature(t)) } }
+            var out: [String: Bool] = [:]
+            for await (id, answer) in g { if let answer { out[id] = answer } }
+            return out
         }
+        if !probed.isEmpty { await cache.store(probed) }
+        return tracks.filter { (known[$0.id] ?? probed[$0.id]) == true }
     }
 
     func search(_ query: String, limit: Int = 30) async throws -> [Track] {
@@ -250,6 +257,40 @@ struct JamendoClient {
     static func isSuccess(_ d: Data) -> Bool {
         guard let s = try? JSONDecoder().decode(StatusOnly.self, from: d) else { return false }
         return (s.headers?.code ?? 0) == 0
+    }
+}
+
+/// Answers of the `fLaC` header check by Jamendo track id, kept on disk for good: without it every
+/// visit to a tab probed 30-50 files per shelf again.
+actor FLACCheckCache {
+    static let shared = FLACCheckCache(file: FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("jamendo-search").appendingPathComponent("flac-checks.json"))
+
+    private let file: URL
+    private var answers: [String: Bool]?
+
+    init(file: URL) { self.file = file }
+
+    func results(for ids: [String]) -> [String: Bool] {
+        let all = loaded()
+        var out: [String: Bool] = [:]
+        for id in ids { if let a = all[id] { out[id] = a } }
+        return out
+    }
+
+    func store(_ new: [String: Bool]) {
+        var all = loaded()
+        all.merge(new) { _, b in b }
+        answers = all
+        try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? JSONEncoder().encode(all).write(to: file, options: .atomic)
+    }
+
+    private func loaded() -> [String: Bool] {
+        if let answers { return answers }
+        let a = (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode([String: Bool].self, from: $0) } ?? [:]
+        answers = a
+        return a
     }
 }
 

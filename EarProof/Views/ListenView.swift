@@ -1,5 +1,4 @@
 import SwiftUI
-import Combine
 
 /// One column per version (A–D): the tile picks what you hear, the button under it sets your ranking.
 /// Ranking never changes the sound and listening never changes a rank.
@@ -7,9 +6,7 @@ struct ListenView: View {
     @Environment(SittingController.self) private var c
     @FocusState private var focus: Int?     // 0...3 = A...D
     @FocusState private var nextFocused: Bool
-    @State private var position = 0.0
     @State private var confirmExit = false
-    private let clock = Timer.publish(every: 0.25, on: .main, in: .common).autoconnect()
     private let letters = ["A", "B", "C", "D"]
 
     var body: some View {
@@ -115,7 +112,6 @@ struct ListenView: View {
         .onChange(of: c.index) { _, _ in
             Task { @MainActor in focus = nil; try? await Task.sleep(for: .milliseconds(50)); focus = 0 }
         }
-        .onReceive(clock) { _ in position = c.engine.position }
     }
 
     /// Transport controls sit with the progress bar.
@@ -125,9 +121,7 @@ struct ListenView: View {
             Button { c.engine.seek(by: -15) } label: { Image(systemName: "gobackward.15") }
             Button { c.engine.togglePlay() } label: { Image(systemName: c.engine.isPlaying ? "pause.fill" : "play.fill") }
             Button { c.engine.seek(by: 15) } label: { Image(systemName: "goforward.15") }
-            Text(fmt(position)).font(.callout.monospacedDigit()).frame(width: 70, alignment: .trailing)
-            ProgressView(value: min(position, max(c.engine.duration, 1)), total: max(c.engine.duration, 1))
-            Text(fmt(c.engine.duration)).font(.callout.monospacedDigit()).frame(width: 70, alignment: .leading)
+            PlaybackProgress()
         }
         .buttonStyle(.bordered)
         .labelStyle(.iconOnly)
@@ -172,6 +166,24 @@ struct ListenView: View {
         }
     }
 
+}
+
+/// Position, bar and length. Redraws itself four times a second; the rest of the Listen screen
+/// only redraws when something on it changes.
+private struct PlaybackProgress: View {
+    @Environment(SittingController.self) private var c
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 0.25)) { _ in
+            let position = c.engine.position, duration = c.engine.duration
+            HStack(spacing: 20) {
+                Text(fmt(position)).font(.callout.monospacedDigit()).frame(width: 70, alignment: .trailing)
+                ProgressView(value: min(position, max(duration, 1)), total: max(duration, 1))
+                Text(fmt(duration)).font(.callout.monospacedDigit()).frame(width: 70, alignment: .leading)
+            }
+        }
+    }
+
     private func fmt(_ s: Double) -> String { String(format: "%d:%02d", Int(s) / 60, Int(s) % 60) }
 }
 
@@ -205,7 +217,6 @@ struct NerdPanel: View {
                     section("Signal")
                     row("Peak", String(format: "%.1f dBFS", s.peakDB))
                     row("RMS", String(format: "%.1f dBFS", s.rmsDB))
-                    row("Energy up to", String(format: "%.1f kHz", s.bandwidthHz / 1000))
                 }
                 block {
                     section("Playback")
@@ -213,9 +224,9 @@ struct NerdPanel: View {
                     row("Length", String(format: "%.1f s", c.engine.duration))
                     row("Engine", "4 nodes, 32-bit float")
                     row("Switching", "instant cut")
-                    row("Level matching", "always on (RMS)")
+                    row("Level matching", "BS.1770 loudness")
                     row("Switches", "\(c.trial.switches)")
-                    row("Output", c.outputRoute())
+                    row("Output", c.outputRoute)
                     row("Output rate", "\(Int(c.engine.outputSampleRate)) Hz")
                 }
                 if let src = c.current?.sourceInfo {
@@ -230,17 +241,20 @@ struct NerdPanel: View {
                     }
                 }
 
-                details
+                details(s)
             }
             .padding(16)
             .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 20))
         }
     }
 
-    @ViewBuilder private var details: some View {
+    /// Revealed on request only. The measured bandwidth lives here too: a cut-off near 16 kHz
+    /// gives a 128 kbps version away by sight.
+    @ViewBuilder private func details(_ s: SpectrumAnalyzer.Snapshot) -> some View {
         if c.showDetails, let song = c.current, let info = song.info[c.trial.mapping[slot]] {
             block {
                 section("Encoding of \(letters[slot]) (revealed)")
+                row("Energy up to", String(format: "%.1f kHz", s.bandwidthHz / 1000))
                 row("Codec", info.codec)
                 row("Container", info.container)
                 row("Bitrate", String(format: "%.1f kbps", info.kbps))

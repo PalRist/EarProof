@@ -17,6 +17,9 @@ final class UploadServer {
 
     private var listener: NWListener?
     private let port: UInt16 = 8080
+    /// A sender that goes quiet this long (phone locked, Wi-Fi gone) is dropped, so the TV never shows
+    /// "Receiving" for an upload that will not finish.
+    var idleTimeout: TimeInterval = 30
     nonisolated static let maxBytes = 1_500_000_000
 
     func start() {
@@ -27,14 +30,14 @@ final class UploadServer {
             let params = NWParameters.tcp
             params.allowLocalEndpointReuse = true      // reopening the screen right away must not hit "address in use"
             let l = try NWListener(using: params, on: NWEndpoint.Port(rawValue: port)!)
-            let pin = self.pin
+            let pin = self.pin, timeout = idleTimeout
             let sink = Sink(self)
-            l.newConnectionHandler = { conn in
+            l.newConnectionHandler = { @Sendable conn in
                 guard !sink.lockedOut else { conn.cancel(); return }
-                let handler = UploadConnection(conn, pin: pin, sink: sink)
+                let handler = UploadConnection(conn, pin: pin, sink: sink, idleTimeout: timeout)
                 handler.start()
             }
-            l.stateUpdateHandler = { st in
+            l.stateUpdateHandler = { @Sendable st in
                 if case .failed(let e) = st { Task { @MainActor in sink.server?.error = e.localizedDescription } }
             }
             l.start(queue: .global(qos: .userInitiated))
@@ -72,7 +75,7 @@ final class UploadServer {
             guard name.hasPrefix("en") else { continue }
             var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
             getnameinfo(sa, socklen_t(sa.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST)
-            let ip = String(cString: host)
+            let ip = String(decoding: host.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
             if !ip.hasPrefix("169.254") { best = best ?? ip }
         }
         return best
@@ -125,20 +128,40 @@ final class UploadConnection: @unchecked Sendable {
     private var name = ""
     private var display = ""           // file name as sent, for the TV's status list
     private var responding = false     // a reply is on its way: ignore anything else the client sends
+    private var idle: DispatchWorkItem?
     private let q = DispatchQueue(label: "earproof.upload")
 
-    init(_ conn: NWConnection, pin: String, sink: Sink) {
-        self.conn = conn; self.pin = pin; self.sink = sink
+    private let idleTimeout: TimeInterval
+
+    init(_ conn: NWConnection, pin: String, sink: Sink, idleTimeout: TimeInterval) {
+        self.conn = conn; self.pin = pin; self.sink = sink; self.idleTimeout = idleTimeout
     }
 
     func start() {
         conn.start(queue: q)
+        q.async { [self] in armIdleTimer() }
         receive()
+    }
+
+    /// Runs on `q`. Restarted whenever data arrives.
+    private func armIdleTimer() {
+        idle?.cancel()
+        let item = DispatchWorkItem { [self] in
+            guard !responding else { return }
+            if file != nil {
+                Diag.error("upload: \(display) timed out after \(Int(idleTimeout)) s without data")
+                sink.rejected(display, "Timed out: nothing arrived for \(Int(idleTimeout)) seconds")
+                try? file?.close(); file = nil
+            }
+            respond(408, "Timed out")
+        }
+        idle = item
+        q.asyncAfter(deadline: .now() + idleTimeout, execute: item)
     }
 
     private func receive() {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 256 * 1024) { [self] data, _, isDone, err in
-            if let data, !data.isEmpty { handle(data) }
+            if let data, !data.isEmpty { armIdleTimer(); handle(data) }
             // Closed or failed: stop here. Asking again on a closed connection returns at once, forever.
             if err != nil || isDone {
                 if file != nil { sink.rejected(display, "Connection lost") }
@@ -244,7 +267,7 @@ final class UploadConnection: @unchecked Sendable {
         guard !responding else { return }
         responding = true
         let body = Data(text.utf8)
-        let status = [200: "OK", 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 411: "Length Required",
+        let status = [200: "OK", 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 408: "Request Timeout", 411: "Length Required",
                       413: "Payload Too Large", 431: "Header Too Large", 500: "Server Error", 507: "Insufficient Storage"][code] ?? "Error"
         var out = Data("HTTP/1.1 \(code) \(status)\r\nContent-Type: \(type)\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n".utf8)
         out.append(body)
@@ -252,6 +275,7 @@ final class UploadConnection: @unchecked Sendable {
     }
 
     private func cleanup() {
+        idle?.cancel(); idle = nil
         try? file?.close(); file = nil
         if let t = tmp { try? FileManager.default.removeItem(at: t); tmp = nil }
         conn.cancel()
