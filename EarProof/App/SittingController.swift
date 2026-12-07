@@ -135,6 +135,7 @@ final class SittingController {
     func go(to i: Int) {
         guard trials.indices.contains(i) else { return }
         index = i
+        focusSlot = 0                    // every song starts on A (the Listen screen moves the cursor there)
         tick?.cancel()
         engine.teardown()
         current = nil
@@ -207,12 +208,12 @@ final class SittingController {
         let played = PlaybackEngine.playbackGains(trial.mapping.map { song.gains[$0] ?? 1 })
         trials[index].gainDB = played.map { 20 * log10(Double($0)) }
         let slotTiers = trial.mapping            // slots 0...3 = versions A...D
-        let start = 0                           // focus lands on A; A/B/C/D are already shuffled per song
         let mine = index
-        try await engine.load(song, slotTiers: slotTiers, initialSlot: start)
+        try await engine.load(song, slotTiers: slotTiers, initialSlot: focusSlot)
         // You may have moved on, exited or skipped while the audio session was starting.
         guard index == mine, phase != .reveal, phase != .pick else { engine.teardown(); return }
-        focusSlot = start
+        // The cursor may have moved while the audio started: play what it is on.
+        if engine.selectedSlot != focusSlot { engine.select(slot: focusSlot) }
         phase = .listening
         engine.seek(to: 0, play: true)
         startTick()
@@ -251,8 +252,12 @@ final class SittingController {
 
     // MARK: listen actions
 
+    /// The cursor is on a version tile. While the next song's audio is still starting there is
+    /// nothing to switch: remember the tile so playback starts there, and count no switch.
     func focused(slot: Int) {
-        guard phase == .listening, slot != engine.selectedSlot else { return }
+        guard phase == .listening else { return }
+        focusSlot = slot
+        guard engine.isLoaded, slot != engine.selectedSlot else { return }
         engine.select(slot: slot)
         trials[index].switches += 1
     }

@@ -30,8 +30,65 @@ final class PlaybackEngine {
     private(set) var selectedSlot = 0
     private(set) var duration: Double = 0
 
+    /// A song is loaded and the versions can be switched.
+    var isLoaded: Bool { !players.isEmpty }
     var outputSampleRate: Double { engine.outputNode.outputFormat(forBus: 0).sampleRate }
     var sourceSampleRate: Double { rate }
+
+    /// Last position seen while playing: after the system stops the engine the players no longer know it.
+    @ObservationIgnored private var lastPosition: Double = 0
+    @ObservationIgnored private var resumeAfterInterruption = false
+
+    init() {
+        let nc = NotificationCenter.default
+        // HDMI or receiver change, new output rate, AirPods...: the system stops the engine and the
+        // players with it. Start again where we were.
+        _ = nc.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.configurationChanged() }
+        }
+        // Siri, another app taking the audio, going to the background.
+        _ = nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] n in
+            let type = (n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt).flatMap(AVAudioSession.InterruptionType.init)
+            let opts = (n.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt).map(AVAudioSession.InterruptionOptions.init) ?? []
+            let began = type == .began, resume = opts.contains(.shouldResume)
+            MainActor.assumeIsolated { self?.interrupted(began: began, shouldResume: resume) }
+        }
+    }
+
+    private func configurationChanged() {
+        guard isLoaded else { return }
+        let wasPlaying = isPlaying
+        let pos = wasPlaying ? lastPosition : position
+        Diag.log("audio output changed (\(Int(outputSampleRate)) Hz): restarting at \(String(format: "%.1f", pos)) s")
+        engine.connect(engine.mainMixerNode, to: engine.outputNode, format: nil)
+        analyzer.rate = outputSampleRate
+        do { engine.prepare(); try engine.start() } catch {
+            Diag.error("audio engine restart failed (\((error as NSError).code))")
+            players.forEach { $0.stop() }
+            frozen = pos; isPlaying = false
+            return
+        }
+        seek(to: pos, play: wasPlaying)
+    }
+
+    private func interrupted(began: Bool, shouldResume: Bool) {
+        guard isLoaded else { return }
+        if began {
+            resumeAfterInterruption = isPlaying
+            if isPlaying { players.forEach { $0.pause() }; frozen = lastPosition; isPlaying = false }
+            return
+        }
+        let pos = frozen ?? lastPosition
+        let play = resumeAfterInterruption && shouldResume
+        resumeAfterInterruption = false
+        let gen = generation
+        Task {
+            _ = try? await AVAudioSession.sharedInstance().activate()
+            guard gen == generation, isLoaded else { return }
+            if !engine.isRunning { engine.prepare(); try? engine.start() }
+            seek(to: pos, play: play)       // fresh schedule: the engine may have been stopped meanwhile
+        }
+    }
 
     /// Gains actually applied: level-matching gains scaled so none boosts above unity.
     static func playbackGains(_ raw: [Float]) -> [Float] {
@@ -99,8 +156,10 @@ final class PlaybackEngine {
     var position: Double {
         if !isPlaying, let frozen { return frozen }
         guard let r = players.first, r.isPlaying,
-              let nt = r.lastRenderTime, let pt = r.playerTime(forNodeTime: nt) else { return Double(startFrame) / rate }
-        return min(Double(startFrame + pt.sampleTime) / rate, duration)
+              let nt = r.lastRenderTime, let pt = r.playerTime(forNodeTime: nt) else { return isPlaying ? lastPosition : Double(startFrame) / rate }
+        let p = max(0, min(Double(startFrame + pt.sampleTime) / rate, duration))
+        lastPosition = p
+        return p
     }
 
     // MARK: transport

@@ -276,7 +276,7 @@ enum UploadPage {
     function send(file){const li=document.createElement('li');li.textContent=file.name+' ';const p=document.createElement('progress');p.max=1;p.value=0;li.appendChild(p);
       const w=document.createElement('span');w.textContent=' waiting';li.appendChild(w);list.appendChild(li);
       queue=queue.then(()=>new Promise(done=>{w.remove();
-      const x=new XMLHttpRequest();x.open('POST','upload?name='+encodeURIComponent(file.name));
+      const x=new XMLHttpRequest();x.open('POST',location.pathname.replace(/\\/?$/,'/')+'upload?name='+encodeURIComponent(file.name));
       x.upload.onprogress=e=>{if(e.lengthComputable)p.value=e.loaded/e.total};
       x.onload=()=>{p.remove();const s=document.createElement('span');s.className=x.status==200?'ok':'err';s.textContent=x.status==200?'✓ received':'✗ '+x.responseText;li.appendChild(s);done()};
       x.onerror=()=>{p.remove();li.append('✗ failed');done()};x.send(file)}))}

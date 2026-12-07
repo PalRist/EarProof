@@ -120,7 +120,7 @@ enum SongPreparer {
 
             // 2. one resample to <= 48 kHz; mono/multichannel -> stereo
             // MP3 supports 32, 44.1 and 48 kHz: anything else is resampled once, for every version alike.
-            let rate: Double = srcRate > 48_000 ? 48_000 : (srcRate >= 32_000 ? srcRate : 44_100)
+            let rate = mp3Rate(for: srcRate)
             var lossless = source
             if rate != srcRate || srcChannels != 2 {
                 lossless = dir.appendingPathComponent("lossless.m4a")
@@ -190,6 +190,14 @@ enum SongPreparer {
         return try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
     }
 
+    /// The rate every version is made at. MPEG-1 Layer III only knows 32, 44.1 and 48 kHz (LAME refuses
+    /// anything else as an output rate); other rates go to the nearest family member: 88.2 -> 44.1, 96 -> 48.
+    static func mp3Rate(for src: Double) -> Double {
+        if [32_000, 44_100, 48_000].contains(src) { return src }
+        if src.truncatingRemainder(dividingBy: 11_025) == 0 { return 44_100 }
+        return 48_000
+    }
+
     // MARK: encode
 
     /// The fixed MP3 profile: LAME, constant bitrate, quality 0 (best), joint stereo, no Xing/LAME tag.
@@ -231,6 +239,9 @@ enum SongPreparer {
         let outFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, channels: 2, interleaved: false)!
         guard let conv = AVAudioConverter(from: inFile.processingFormat, to: outFormat) else { throw PrepError.decode("converter") }
         conv.sampleRateConverterQuality = AVAudioQuality.max.rawValue
+        // Surround sources: mix every channel in. Without this the converter keeps only the first two
+        // (front left and right) and drops the centre channel, where the vocals usually are.
+        if inFile.processingFormat.channelCount > 2 { conv.downmix = true }
         let inCap: AVAudioFrameCount = 16_384
         let inBuf = AVAudioPCMBuffer(pcmFormat: inFile.processingFormat, frameCapacity: inCap)!
         let outBuf = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: 32_768)!
@@ -385,21 +396,35 @@ enum SongPreparer {
     /// The best lag must beat the best distant lag by at least 5%.
     static let alignMargin: Float = 0.95
 
-    /// A loud-enough stretch near the start of the song to correlate on.
+    /// The most energetic 1.5 s in the first minute: the clearest stretch to correlate on.
+    /// (A fixed loudness threshold misses quiet classical and ambient intros and lands on near-silence.)
     static func alignmentWindow(_ ref: AVAudioFile) throws -> (start: AVAudioFramePosition, samples: [Float]) {
         let rate = Int(ref.processingFormat.sampleRate)
         let len = rate * 3 / 2
-        let probe = try readMono(ref, start: 0, count: rate * 30)
+        let lag = 8192                                   // room for negative lags (see `align`)
+        let probe = try readMono(ref, start: 0, count: rate * 60)
         let block = 4096
-        var s = 0
-        var i = 0
-        while i + block < probe.count {
-            var r: Float = 0
-            vDSP_rmsqv(Array(probe[i..<(i + block)]), 1, &r, vDSP_Length(block))
-            if r > 0.02 { s = i; break }
-            i += block
+        let span = max(1, len / block)                   // blocks per window
+        var energy: [Double] = []
+        probe.withUnsafeBufferPointer { p in
+            var i = 0
+            while i + block <= p.count {
+                var e: Float = 0
+                vDSP_svesq(p.baseAddress! + i, 1, &e, vDSP_Length(block))
+                energy.append(Double(e)); i += block
+            }
         }
-        s = max(s, 8192)   // leave room for negative lags
+        // The candidate must still hold window + lag after the start.
+        let lastStart = Int(ref.length) - len - lag
+        var best = lag / block, bestE = -1.0
+        if energy.count >= span {
+            var run = energy[0..<span].reduce(0, +)
+            for b in 0...(energy.count - span) {
+                if b > 0 { run += energy[b + span - 1] - energy[b - 1] }
+                if b * block >= lag, b * block <= lastStart, run > bestE { bestE = run; best = b }
+            }
+        }
+        let s = best * block
         return (AVAudioFramePosition(s), try readMono(ref, start: AVAudioFramePosition(s), count: len))
     }
 

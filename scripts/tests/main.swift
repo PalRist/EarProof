@@ -198,7 +198,30 @@ do {
     try offset(of: try makeSource(seconds: 12, leadingSilence: 5), label: "5 s silent intro", expectExact: true)
     try offset(of: try makeSource(seconds: 120), label: "2 minute song", expectExact: true)
     try offset(of: try makeSource(seconds: 12, tonalOnly: true), label: "pure tonal song", expectExact: false)
+    try offset(of: try makeSource(seconds: 45, leadingSilence: 35), label: "35 s silent intro", expectExact: true)
 }
+
+// MARK: sample rates and channels
+check(SongPreparer.mp3Rate(for: 44_100) == 44_100 && SongPreparer.mp3Rate(for: 48_000) == 48_000 && SongPreparer.mp3Rate(for: 32_000) == 32_000,
+      "MP3 rates are kept as they are")
+check(SongPreparer.mp3Rate(for: 88_200) == 44_100 && SongPreparer.mp3Rate(for: 96_000) == 48_000 && SongPreparer.mp3Rate(for: 22_050) == 44_100
+      && SongPreparer.mp3Rate(for: 37_800) == 48_000, "other rates go to a rate MP3 supports (88.2->44.1, 96->48, 37.8->48)")
+do {
+    // 5.1 with sound only in the centre channel: the stereo version must not be silent.
+    let layout = AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_MPEG_5_1_A)!   // L R C LFE Ls Rs
+    let fmt = AVAudioFormat(standardFormatWithSampleRate: rate, channelLayout: layout)
+    let n = AVAudioFrameCount(rate * 2)
+    let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: n)!; buf.frameLength = n
+    for c in 0..<6 { for i in 0..<Int(n) { buf.floatChannelData![c][i] = c == 2 ? 0.5 * sinf(2 * .pi * 440 * Float(i) / Float(rate)) : 0 } }
+    let url = dir.appendingPathComponent("centre.caf")
+    var settings = fmt.settings; settings[AVFormatIDKey] = kAudioFormatLinearPCM
+    try AVAudioFile(forWriting: url, settings: settings, commonFormat: .pcmFormatFloat32, interleaved: false).write(from: buf)
+    var peak: Float = 0
+    try SongPreparer.forEachStereoBuffer(from: url, rate: rate) { b in
+        for c in 0..<2 { for i in 0..<Int(b.frameLength) { peak = max(peak, abs(b.floatChannelData![c][i])) } }
+    }
+    check(peak > 0.1, "5.1 centre channel is mixed into stereo (peak \(String(format: "%.2f", peak)))")
+} catch { check(false, "5.1 downmix: \(error)") }
 
 // Optional: real audio, e.g. scripts/run-tests.sh ~/Music/song.flac
 for path in CommandLine.arguments.dropFirst() {
