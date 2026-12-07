@@ -42,9 +42,12 @@ final class PlaybackEngine {
     /// slotTiers: tier played by each of the 4 slots.
     func load(_ song: PreparedSong, slotTiers: [Tier], initialSlot: Int) async throws {
         teardown()
+        // Another load or a teardown during an await below makes this one stale: stop, touch nothing.
+        let mine = generation
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .default)
         _ = try? await session.activate()      // async activation: never blocks the main thread
+        guard generation == mine else { throw CancellationError() }
 
         files = try slotTiers.map { try AVAudioFile(forReading: song.files[$0]!) }
         offsets = slotTiers.map { song.offsets[$0] ?? 0 }
@@ -72,6 +75,7 @@ final class PlaybackEngine {
             Diag.error("audio engine start failed (\((error as NSError).code)), retrying")
             engine.stop(); engine.reset()
             try? await Task.sleep(for: .milliseconds(500))
+            guard generation == mine else { throw CancellationError() }
             do { engine.prepare(); try engine.start() } catch {
                 Diag.error("audio engine start failed again (\((error as NSError).code))")
                 throw AudioStartError(underlying: error)
@@ -139,16 +143,18 @@ final class PlaybackEngine {
     private func schedule(_ i: Int, from frame: AVAudioFramePosition, gen: Int) {
         let p = players[i], f = files[i]
         var src = frame + AVAudioFramePosition(offsets[i])
+        var lead: AVAudioFramePosition = 0
         if src < 0 {
-            let lead = AVAudioFrameCount(-src)
-            if let b = AVAudioPCMBuffer(pcmFormat: f.processingFormat, frameCapacity: lead) {
-                b.frameLength = lead
+            lead = -src
+            if let b = AVAudioPCMBuffer(pcmFormat: f.processingFormat, frameCapacity: AVAudioFrameCount(lead)) {
+                b.frameLength = AVAudioFrameCount(lead)
                 for c in 0..<Int(f.processingFormat.channelCount) { b.floatChannelData![c].update(repeating: 0, count: Int(lead)) }
                 p.scheduleBuffer(b, completionHandler: nil)
             }
             src = 0
         }
-        let count = max(0, min(f.length - src, length - frame + AVAudioFramePosition(max(offsets[i], 0))))
+        // Every slot covers the same stretch of the lossless timeline: from `frame` to the end of the song.
+        let count = max(0, min(f.length - src, length - frame - lead))
         guard count > 0 else { return }
         if i == 0 {   // slot 0 is the clock and end-of-song signal
             p.scheduleSegment(f, startingFrame: src, frameCount: AVAudioFrameCount(count), at: nil,

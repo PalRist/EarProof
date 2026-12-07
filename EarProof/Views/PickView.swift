@@ -322,17 +322,10 @@ struct PickView: View {
         message = nil
         let sources = tab.quickPickSources
         do {
-            if sources.isEmpty {
-                c.selected = try await client.quickPick(n)
-            } else {
-                let picked = await client.quickPick(n, from: sources)
-                if picked.isEmpty { message = "No FLAC tracks found"; return }
-                c.selected = picked
-                if picked.count < n { message = "Only \(picked.count) FLAC tracks found" }
-            }
-        } catch JamendoError.shortFill(let n) {
-            message = "Only \(n) FLAC tracks found"
-            if let all = try? await client.featured() { c.selected = Array(all.prefix(n)) }
+            let picked = sources.isEmpty ? try await client.quickPick(n) : await client.quickPick(n, from: sources)
+            if picked.isEmpty { message = "No FLAC tracks found"; return }
+            c.selected = picked
+            if picked.count < n { message = "Only \(picked.count) FLAC tracks found" }
         } catch { message = error.localizedDescription }
     }
 }

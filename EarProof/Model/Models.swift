@@ -126,8 +126,22 @@ enum HistoryStore {
         return trials.map(\.song.jamendoID).filter { seen.insert($0).inserted }
     }
 
+    /// iCloud key-value storage takes at most 1 MB per value and tvOS keeps little in user defaults,
+    /// and an oversized write is dropped without a word. Long sittings add up (200 songs is about
+    /// 90 KB), so the oldest sittings go first until the history fits.
+    static let maxBytes = 400_000
+
+    static func encodeTrimmed(_ all: [Sitting]) -> Data? {
+        var keep = all[...]
+        while let data = try? JSONEncoder().encode(Array(keep)) {
+            if data.count <= maxBytes || keep.count <= 1 { return data }
+            keep = keep.dropFirst()
+        }
+        return nil
+    }
+
     private static func save(_ all: [Sitting]) {
-        guard let data = try? JSONEncoder().encode(all) else { return }
+        guard let data = encodeTrimmed(all) else { return }
         UserDefaults.standard.set(data, forKey: key)
         NSUbiquitousKeyValueStore.default.set(data, forKey: key)
         NSUbiquitousKeyValueStore.default.synchronize()

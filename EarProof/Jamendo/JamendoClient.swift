@@ -11,16 +11,20 @@ struct Track: Identifiable, Hashable {
     let licence: String
 
     var ref: SongRef { SongRef(jamendoID: id, title: name, artist: artist, licence: licence, flacSHA256: nil) }
+
+    // Identity is the id alone: the same song can come back from two endpoints with, say, a
+    // different image URL, and must still count as one song (one cache folder per id).
+    static func == (a: Track, b: Track) -> Bool { a.id == b.id }
+    func hash(into h: inout Hasher) { h.combine(id) }
 }
 
 enum JamendoError: LocalizedError {
-    case noClientID, http(Int), api(String), shortFill(Int)
+    case noClientID, http(Int), api(String)
     var errorDescription: String? {
         switch self {
         case .noClientID: "No Jamendo client ID set."
         case .http(let c): "Jamendo is unavailable (HTTP \(c))."
         case .api(let m): "Jamendo: \(m)"
-        case .shortFill(let n): "Only \(n) FLAC tracks found"
         }
     }
 }
@@ -189,6 +193,7 @@ struct JamendoClient {
     }
 
     /// Quick pick: random songs from the curated playlist; if it has fewer than `n`, top up with this week's trending.
+    /// Returns fewer than `n` when not enough usable tracks turn up.
     func quickPick(_ n: Int) async throws -> [Track] {
         var out = Array(try await featured().shuffled().prefix(n))
         var offset = 0
@@ -200,7 +205,6 @@ struct JamendoClient {
             for t in await usable(fresh) where out.count < n { out.append(t) }
             if raw.isEmpty { break }
         }
-        if out.count < n { throw JamendoError.shortFill(out.count) }
         return out
     }
 
@@ -228,12 +232,24 @@ struct JamendoClient {
         do {
             let (d, resp) = try await URLSession.shared.data(from: url)
             if let h = resp as? HTTPURLResponse, !(200..<300).contains(h.statusCode) { throw JamendoError.http(h.statusCode) }
-            try? d.write(to: file)
+            // Jamendo reports errors (bad client ID, rate limit) with HTTP 200: never keep those for a day.
+            if isSuccess(d) { try? d.write(to: file) }
             return d
         } catch {
             if let d = try? Data(contentsOf: file) { return d }   // stale cache beats nothing
             throw error
         }
+    }
+
+    private struct StatusOnly: Decodable {
+        struct Headers: Decodable { let code: Int? }
+        let headers: Headers?
+    }
+
+    /// A response worth caching: valid JSON whose `headers.code`, if present, is 0.
+    static func isSuccess(_ d: Data) -> Bool {
+        guard let s = try? JSONDecoder().decode(StatusOnly.self, from: d) else { return false }
+        return (s.headers?.code ?? 0) == 0
     }
 }
 

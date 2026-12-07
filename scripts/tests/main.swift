@@ -149,6 +149,35 @@ do {
     check(h.count == 20 && h.last?.songs.first?.song.jamendoID == "x30", "history keeps the newest 20")
     HistoryStore.reset()
     check(HistoryStore.load().isEmpty, "history reset empties it")
+
+    // Long sittings: the stored history must stay under the size limit, dropping the oldest first.
+    func big(_ minutes: Int) -> Sitting {
+        var s = sitting(minutes)
+        s.songs = (0..<200).map { k in
+            var t = SongTrial(song: SongRef(jamendoID: "\(minutes)-\(k)", title: "A fairly long song title", artist: "Some artist",
+                                            licence: "CC BY-NC-SA 4.0", flacSHA256: String(repeating: "ab", count: 32)),
+                              mapping: Tier.allCases)
+            t.labels = Tier.allCases.map { Optional($0) }; t.measuredKbps = [0, 320, 256, 128]; t.gainDB = [0, -0.1, -0.2, -0.3]
+            return t
+        }
+        return s
+    }
+    let bigs = (1...20).map(big)
+    let data = HistoryStore.encodeTrimmed(bigs)
+    let kept = data.flatMap { try? JSONDecoder().decode([Sitting].self, from: $0) } ?? []
+    check((data?.count ?? .max) <= HistoryStore.maxBytes && !kept.isEmpty && kept.last?.id == bigs.last?.id,
+          "20 sittings of 200 songs are trimmed to fit (\(kept.count) kept, \(data?.count ?? 0) bytes), newest kept")
+}
+
+// MARK: identity and Jamendo responses
+do {
+    let u = URL(string: "https://example.com/a.flac")!
+    let a = Track(id: "1", name: "n", artist: "a", imageURL: URL(string: "https://img/1"), previewURL: nil, flacURL: u, licence: "CC")
+    let b = Track(id: "1", name: "n", artist: "a", imageURL: URL(string: "https://img/2"), previewURL: nil, flacURL: u, licence: "CC")
+    check(a == b && Set([a, b]).count == 1, "the same Jamendo song from two endpoints is one song")
+    check(JamendoClient.isSuccess(Data(#"{"headers":{"status":"success","code":0},"results":[]}"#.utf8)), "a good response is cached")
+    check(!JamendoClient.isSuccess(Data(#"{"headers":{"status":"failed","code":5,"error_message":"bad id"},"results":[]}"#.utf8)), "an error response is not cached")
+    check(!JamendoClient.isSuccess(Data("<html>".utf8)), "a non-JSON response is not cached")
 }
 
 // MARK: awkward songs: align must either be right or refuse, never be wrong

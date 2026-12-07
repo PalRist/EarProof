@@ -17,21 +17,31 @@ final class LocalLibrary {
         return d
     }
 
+    private var reloads = 0
+
     func reload() async {
-        let files = ((try? FileManager.default.contentsOfDirectory(at: Self.dir, includingPropertiesForKeys: nil)) ?? [])
-            .filter { $0.pathExtension.lowercased() == "flac" }
-            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
-        var out: [Track] = []
-        var details: [String: TrackInfo] = [:]
-        for f in files {
-            let t = await Self.track(for: f)
-            out.append(t)
-            details[t.id] = try? SongPreparer.trackInfo(f)
-        }
+        reloads += 1
+        let mine = reloads
+        // Reading tags and format details opens every file: keep that off the main thread.
+        let (out, details) = await Task.detached(priority: .userInitiated) { () -> ([Track], [String: TrackInfo]) in
+            let files = ((try? FileManager.default.contentsOfDirectory(at: Self.dir, includingPropertiesForKeys: nil)) ?? [])
+                .filter { $0.pathExtension.lowercased() == "flac" }
+                .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+            var out: [Track] = []
+            var details: [String: TrackInfo] = [:]
+            for f in files {
+                let t = await Self.track(for: f)
+                out.append(t)
+                details[t.id] = try? SongPreparer.trackInfo(f)
+            }
+            return (out, details)
+        }.value
+        guard mine == reloads else { return }      // files arriving quickly: only the newest scan counts
         tracks = out; info = details
     }
 
     func remove(_ t: Track) {
+        reloads += 1                // a scan already under way may still list this file
         try? FileManager.default.removeItem(at: t.flacURL)
         if let art = t.imageURL { try? FileManager.default.removeItem(at: art) }
         tracks.removeAll { $0.id == t.id }

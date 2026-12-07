@@ -123,6 +123,8 @@ final class SittingController {
                     if self.index == i { self.prepareProgress = p }
                 }
             }
+            // A cancelled run's files may already be evicted: don't mark it ready.
+            try Task.checkCancellation()
             await MainActor.run { _ = self?.ready.insert(i) }
             return song
         }
@@ -198,6 +200,7 @@ final class SittingController {
     private func begin(_ song: PreparedSong) async throws {
         current = song
         trials[index].song.flacSHA256 = song.sha256
+        trials[index].note = nil        // an earlier failure (now retried via Previous) no longer applies
         showDetails = false
         if showNerd { trials[index].nerdInfoViewed = true }
         trials[index].measuredKbps = trial.mapping.map { Int((song.kbps[$0] ?? 0).rounded()) }
@@ -238,6 +241,7 @@ final class SittingController {
     }
 
     func abort(_ message: String) {
+        showNerd = false; engine.analyzer.enabled = false
         tick?.cancel(); engine.teardown()
         tasks.values.forEach { $0.cancel() }; tasks = [:]
         Diag.error("session aborted: \(message)")

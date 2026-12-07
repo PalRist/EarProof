@@ -24,10 +24,13 @@ final class UploadServer {
         pin = String(format: "%04d", Int.random(in: 0...9999))
         error = nil; received = []; inProgress = [:]; recent = []
         do {
-            let l = try NWListener(using: .tcp, on: NWEndpoint.Port(rawValue: port)!)
+            let params = NWParameters.tcp
+            params.allowLocalEndpointReuse = true      // reopening the screen right away must not hit "address in use"
+            let l = try NWListener(using: params, on: NWEndpoint.Port(rawValue: port)!)
             let pin = self.pin
             let sink = Sink(self)
             l.newConnectionHandler = { conn in
+                guard !sink.lockedOut else { conn.cancel(); return }
                 let handler = UploadConnection(conn, pin: pin, sink: sink)
                 handler.start()
             }
@@ -42,6 +45,12 @@ final class UploadServer {
     }
 
     func stop() { listener?.cancel(); listener = nil }
+
+    fileprivate func lockOut() {
+        address = nil
+        error = "Too many wrong PINs were tried, so receiving stopped. Leave this screen and open it again for a new PIN."
+        Diag.error("upload server: stopped after \(Sink.maxWrongPINs) wrong PINs")
+    }
 
     fileprivate func progress(_ name: String, _ f: Double) { inProgress[name] = f }
     fileprivate func finished(_ name: String, saved: String?, reason: String?) {
@@ -80,6 +89,23 @@ struct UploadResult: Identifiable, Hashable {
 final class Sink: @unchecked Sendable {
     weak var server: UploadServer?
     init(_ s: UploadServer) { server = s }
+
+    /// The PIN has 4 digits: after this many wrong guesses the address stops working,
+    /// so guessing it on the network has about a 0.1% chance.
+    static let maxWrongPINs = 10
+    private let lock = NSLock()
+    private var wrongPINs = 0
+    var lockedOut: Bool { lock.withLock { wrongPINs >= Self.maxWrongPINs } }
+
+    func wrongPIN() {
+        let now = lock.withLock { wrongPINs += 1; return wrongPINs == Self.maxWrongPINs }
+        guard now else { return }
+        Task { @MainActor in
+            server?.stop()
+            server?.lockOut()
+        }
+    }
+
     func progress(_ name: String, _ f: Double) { Task { @MainActor in server?.progress(name, f) } }
     func got(_ name: String, saved: String) { Task { @MainActor in server?.finished(name, saved: saved, reason: nil) } }
     func rejected(_ name: String, _ reason: String) { Task { @MainActor in server?.finished(name, saved: nil, reason: reason) } }
@@ -98,6 +124,7 @@ final class UploadConnection: @unchecked Sendable {
     private var reported = -1          // last progress step sent (percent)
     private var name = ""
     private var display = ""           // file name as sent, for the TV's status list
+    private var responding = false     // a reply is on its way: ignore anything else the client sends
     private let q = DispatchQueue(label: "earproof.upload")
 
     init(_ conn: NWConnection, pin: String, sink: Sink) {
@@ -112,15 +139,18 @@ final class UploadConnection: @unchecked Sendable {
     private func receive() {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 256 * 1024) { [self] data, _, isDone, err in
             if let data, !data.isEmpty { handle(data) }
-            if err != nil || (isDone && file == nil && remaining == 0) {
+            // Closed or failed: stop here. Asking again on a closed connection returns at once, forever.
+            if err != nil || isDone {
                 if file != nil { sink.rejected(display, "Connection lost") }
-                cleanup(); return
+                if !responding { cleanup() }       // otherwise the reply's completion cleans up
+                return
             }
             if conn.state != .cancelled { receive() }
         }
     }
 
     private func handle(_ data: Data) {
+        if responding { return }
         if file != nil { write(data); return }
         buffer.append(data)
         guard let r = buffer.range(of: Data("\r\n\r\n".utf8)) else {
@@ -141,7 +171,11 @@ final class UploadConnection: @unchecked Sendable {
         let comps = URLComponents(string: String(parts[1]))
         let path = comps?.path ?? "/"
         let seg = path.split(separator: "/").map(String.init)
-        guard seg.first == pin else { return respond(403, "Wrong PIN") }
+        guard seg.first == pin else {
+            // Only a number in the PIN's place is a guess; browsers also ask for /favicon.ico and the like.
+            if let s = seg.first, !s.isEmpty, s.allSatisfy(\.isNumber) { sink.wrongPIN(); return respond(403, "Wrong PIN") }
+            return respond(404, "Not found")
+        }
         var length = 0
         for l in lines.dropFirst() {
             let kv = l.split(separator: ":", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
@@ -151,7 +185,11 @@ final class UploadConnection: @unchecked Sendable {
         if method == "POST", seg.count == 2, seg[1] == "upload" {
             let raw = comps?.queryItems?.first { $0.name == "name" }?.value ?? "track.flac"
             display = (raw as NSString).lastPathComponent
-            guard length > 0, length <= UploadServer.maxBytes else {
+            guard length > 0 else {
+                sink.rejected(display, "Empty or unsupported upload")
+                return respond(411, "Content-Length required")
+            }
+            guard length <= UploadServer.maxBytes else {
                 sink.rejected(display, "Too large (limit 1.5 GB)")
                 return respond(413, "File too large")
             }
@@ -172,7 +210,12 @@ final class UploadConnection: @unchecked Sendable {
 
     private func write(_ data: Data) {
         let chunk = data.prefix(remaining)
-        try? file?.write(contentsOf: chunk)
+        do { try file?.write(contentsOf: chunk) } catch {
+            // Usually a full disk. A truncated FLAC can still open, so never keep it.
+            try? file?.close(); file = nil
+            sink.rejected(display, "Not enough space on the Apple TV")
+            return respond(507, "Not enough space")
+        }
         remaining -= chunk.count
         let pct = total > 0 ? (total - remaining) * 100 / total : 100
         if pct >= reported + 2 { reported = pct; sink.progress(display, Double(pct) / 100) }   // a few dozen updates per file
@@ -198,8 +241,11 @@ final class UploadConnection: @unchecked Sendable {
     }
 
     private func respond(_ code: Int, _ text: String, type: String = "text/plain; charset=utf-8") {
+        guard !responding else { return }
+        responding = true
         let body = Data(text.utf8)
-        let status = [200: "OK", 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 413: "Payload Too Large", 431: "Header Too Large", 500: "Server Error"][code] ?? "Error"
+        let status = [200: "OK", 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 411: "Length Required",
+                      413: "Payload Too Large", 431: "Header Too Large", 500: "Server Error", 507: "Insufficient Storage"][code] ?? "Error"
         var out = Data("HTTP/1.1 \(code) \(status)\r\nContent-Type: \(type)\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n".utf8)
         out.append(body)
         conn.send(content: out, completion: .contentProcessed { [self] _ in cleanup() })
